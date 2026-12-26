@@ -46,6 +46,9 @@ const K_MARKER_MODEL_KEY: u64 = 0xCD94_10AF_4AF8_A0C9; // prop_am_ic_cr_arrow_1
 const TOAST_HOLD_SECS: f32 = 1.6;
 const TOAST_FADE_SECS: f32 = 0.6;
 
+/// Spacing of the internal speed profile grid, in metres.
+const PROFILE_DS: f32 = 1.0;
+
 // ---------------------------------------------------------------------------
 // Data structures
 // ---------------------------------------------------------------------------
@@ -240,6 +243,145 @@ impl Default for Placement {
             thick: 1.0,
             color: 0,
         }
+    }
+}
+
+/// Builds the target speed profile along the route (m/s) on a 1 m grid.
+///
+/// Corner limits come from local route curvature (lateral grip), then a backward pass
+/// applies braking and a forward pass applies corner-exit acceleration. Acceleration is
+/// strongest just after the apex and tapers off near the straight-line top speed.
+fn build_speed_profile(
+    route: &Route,
+    straight_speed: f32,
+    max_lat_g: f32,
+    brake_g: f32,
+    accel_g: f32,
+) -> Vec<f32> {
+    let len = route.length;
+    if route.pts.len() < 3 || len < 2.0 {
+        return Vec::new();
+    }
+    let ds = PROFILE_DS;
+    let n = ((len / ds).ceil() as usize).max(2) + 1;
+    let mut samples = Vec::with_capacity(n);
+    for i in 0..n {
+        samples.push((i as f32 * ds).min(len));
+    }
+    if let Some(last) = samples.last_mut() {
+        *last = len;
+    }
+
+    let vmax = straight_speed.max(5.0);
+    let lat_a = (max_lat_g.max(0.2) * 9.81).max(0.5);
+    let brake_a = (brake_g.max(0.2) * 9.81).max(0.5);
+    let accel_a = (accel_g.max(0.1) * 9.81).max(0.5);
+
+    // Curvature at each sample: take the tightest of two probe windows so short, sharp
+    // corners are not averaged away and long bends still get their true radius.
+    let mut limit = vec![vmax; n];
+    for (i, &si) in samples.iter().enumerate() {
+        let mut radius = f32::INFINITY;
+        for look in [2.0f32, 4.5f32] {
+            let a = (si - look).max(0.0);
+            let b = (si + look).min(len);
+            let span = b - a;
+            if span < 1.5 {
+                continue;
+            }
+            let h1 = route.heading_at(a);
+            let h2 = route.heading_at(b);
+            if h1.len() < 0.2 || h2.len() < 0.2 {
+                continue;
+            }
+            let turn = signed_turn(h1, h2).abs();
+            if turn > 0.005 {
+                radius = radius.min((span / turn).clamp(3.0, 4000.0));
+            }
+        }
+        if radius.is_finite() {
+            limit[i] = (lat_a * radius).sqrt().clamp(4.0, vmax);
+        }
+    }
+
+    // Light smoothing so the ribbon colour does not flicker between adjacent samples.
+    for _ in 0..2 {
+        let mut smoothed = limit.clone();
+        for i in 1..limit.len().saturating_sub(1) {
+            smoothed[i] = (limit[i - 1] + limit[i] * 2.0 + limit[i + 1]) * 0.25;
+        }
+        limit = smoothed;
+    }
+
+    let mut v = limit;
+    let last = v.len() - 1;
+    v[last] = v[last].min(vmax * 0.55); // slow down approaching the route end / destination
+
+    // Backward pass: brake early enough for every corner and the destination.
+    for i in (0..last).rev() {
+        let ds_i = (samples[i + 1] - samples[i]).max(0.2);
+        let allowed = (v[i + 1] * v[i + 1] + 2.0 * brake_a * ds_i).sqrt();
+        if v[i] > allowed {
+            v[i] = allowed;
+        }
+    }
+
+    // Forward pass: corner exit acceleration, stronger at low speed and softer near vmax.
+    for i in 1..v.len() {
+        let ds_i = (samples[i] - samples[i - 1]).max(0.2);
+        let frac = (v[i - 1] / vmax).clamp(0.0, 1.0);
+        let a = accel_a * (0.55 + 0.45 * (1.0 - frac * frac));
+        let allowed = (v[i - 1] * v[i - 1] + 2.0 * a * ds_i).sqrt();
+        if v[i] > allowed {
+            v[i] = allowed;
+        }
+    }
+
+    v
+}
+
+/// Rates the route at `s` from the profile's actual acceleration (m/s²), not a
+/// speed-dependent per-metre slope, so corner exits turn green while accelerating.
+fn classify_speed(
+    profile: &[f32],
+    profile_ds: f32,
+    route_length: f32,
+    s: f32,
+    straight_speed: f32,
+    brake_g: f32,
+    accel_g: f32,
+) -> SpeedClass {
+    let n = profile.len();
+    if n < 3 || profile_ds <= 0.01 {
+        return SpeedClass::Fast;
+    }
+    let idx = (s.clamp(0.0, route_length) / profile_ds).round() as isize;
+    let i = idx.clamp(0, (n - 1) as isize) as usize;
+    // Central difference over about +/- 2 m.
+    let span = ((2.0 / profile_ds).round() as usize).max(1);
+    let im = i.saturating_sub(span);
+    let ip = (i + span).min(n - 1);
+    let dist = ((ip - im) as f32 * profile_ds).max(0.5);
+    let v = profile[i];
+    let a = (profile[ip] * profile[ip] - profile[im] * profile[im]) / (2.0 * dist);
+
+    let vmax = straight_speed.max(5.0);
+    let ratio = (v / vmax).clamp(0.0, 1.2);
+    let g = 9.81f32;
+    let brake_limit = (brake_g.max(0.2) * g).max(0.5);
+    let accel_limit = (accel_g.max(0.1) * g).max(0.5);
+
+    let braking = a < -0.28 * brake_limit;
+    let accelerating = a > 0.28 * accel_limit;
+
+    if braking {
+        SpeedClass::Brake
+    } else if accelerating || ratio >= 0.88 {
+        SpeedClass::Fast
+    } else if ratio < 0.60 {
+        SpeedClass::Brake // sharp corner held at low speed
+    } else {
+        SpeedClass::Coast // lift / moderate corner / transition
     }
 }
 
@@ -1028,7 +1170,6 @@ impl GpsEngine {
         sig ^= q(self.s.trace_max_lat_g).rotate_left(17);
         sig ^= q(self.s.trace_brake_g).rotate_left(29);
         sig ^= q(self.s.trace_accel_g).rotate_left(41);
-        sig ^= q(self.s.trace_sample_step).rotate_left(53);
         sig
     }
 
@@ -1040,112 +1181,37 @@ impl GpsEngine {
             return;
         }
         let sig = self.speed_profile_sig();
-        let ds = self.s.trace_sample_step.clamp(1.5, 20.0);
         if self.speed_profile_route == self.route.id
             && self.speed_profile_sig == sig
-            && (self.speed_profile_ds - ds).abs() < 0.01
+            && (self.speed_profile_ds - PROFILE_DS).abs() < 0.01
             && !self.speed_profile.is_empty()
         {
             return;
         }
 
-        let n = ((self.route.length / ds).ceil() as usize).max(2) + 1;
-        let mut samples = Vec::with_capacity(n);
-        let mut s = 0.0f32;
-        for _ in 0..n {
-            samples.push(s.min(self.route.length));
-            s += ds;
-        }
-        if let Some(last) = samples.last_mut() {
-            *last = self.route.length;
-        }
-
-        let look = (ds * 2.0).max(6.0);
-        let vmax = self.s.trace_straight_speed.max(5.0);
-        let lat_a = (self.s.trace_max_lat_g.max(0.2) * 9.81).max(0.5);
-
-        let mut limit = vec![vmax; samples.len()];
-        for (i, &si) in samples.iter().enumerate() {
-            let h1 = self.route.heading_at((si - look).max(0.0));
-            let h2 = self.route.heading_at((si + look).min(self.route.length));
-            let turn = signed_turn(h1, h2).abs();
-            if turn < 0.01 || h1.len() < 0.2 || h2.len() < 0.2 {
-                continue;
-            }
-            let dist = ((si + look).min(self.route.length) - (si - look).max(0.0)).max(1.0);
-            let radius = (dist / turn).clamp(4.0, 2000.0);
-            let corner_v = (lat_a * radius).sqrt();
-            limit[i] = corner_v.clamp(4.0, vmax);
-        }
-
-        // Soften single-point spikes a bit for a smoother ribbon.
-        for _ in 0..2 {
-            let mut smoothed = limit.clone();
-            for i in 1..limit.len().saturating_sub(1) {
-                smoothed[i] = (limit[i - 1] + limit[i] * 2.0 + limit[i + 1]) * 0.25;
-            }
-            limit = smoothed;
-        }
-
-        let mut v = limit.clone();
-        let brake_a = (self.s.trace_brake_g.max(0.2) * 9.81).max(0.5);
-        let accel_a = (self.s.trace_accel_g.max(0.1) * 9.81).max(0.5);
-        if v.len() >= 2 {
-            let last = v.len() - 1;
-            v[last] = v[last].min(vmax * 0.55); // approaching route end / destination
-            for i in (0..last).rev() {
-                let ds_i = (samples[i + 1] - samples[i]).max(0.5);
-                let allowed = (v[i + 1] * v[i + 1] + 2.0 * brake_a * ds_i).sqrt();
-                if v[i] > allowed {
-                    v[i] = allowed;
-                }
-            }
-            for i in 1..v.len() {
-                let ds_i = (samples[i] - samples[i - 1]).max(0.5);
-                let allowed = (v[i - 1] * v[i - 1] + 2.0 * accel_a * ds_i).sqrt();
-                if v[i] > allowed {
-                    v[i] = allowed;
-                }
-            }
-        }
-
+        let v = build_speed_profile(
+            &self.route,
+            self.s.trace_straight_speed,
+            self.s.trace_max_lat_g,
+            self.s.trace_brake_g,
+            self.s.trace_accel_g,
+        );
         self.speed_profile = v;
         self.speed_profile_route = self.route.id;
         self.speed_profile_sig = sig;
-        self.speed_profile_ds = ds;
+        self.speed_profile_ds = PROFILE_DS;
     }
 
     fn speed_class_at(&self, s: f32) -> SpeedClass {
-        let n = self.speed_profile.len();
-        if n < 3 || self.speed_profile_ds <= 0.01 {
-            return SpeedClass::Fast;
-        }
-        let s = s.clamp(0.0, self.route.length);
-        let idx = (s / self.speed_profile_ds).round() as isize;
-        let i = idx.clamp(0, (n - 1) as isize) as usize;
-        let im = i.saturating_sub(1);
-        let ip = (i + 1).min(n - 1);
-        let v = self.speed_profile[i];
-        let v_prev = self.speed_profile[im];
-        let v_next = self.speed_profile[ip];
-        let ds_back = ((i - im) as f32 * self.speed_profile_ds).max(0.5);
-        let ds_fwd = ((ip - i) as f32 * self.speed_profile_ds).max(0.5);
-        let dv_ds = (v_next - v_prev) / (ds_back + ds_fwd);
-        let g = 9.81f32;
-        let straight = self.s.trace_straight_speed.max(5.0);
-        let ratio = (v / straight).clamp(0.0, 1.2);
-        let braking = dv_ds < -0.035 || (v_next + 1.2 < v && ratio < 0.92);
-        let hard_brake = dv_ds < -0.09
-            || (v_next + 2.5 < v && (self.s.trace_brake_g * g * 0.35) > 0.0 && ratio < 0.75);
-        let accelerating = dv_ds > 0.04 && v + 0.8 < v_next;
-
-        if hard_brake || (braking && ratio < 0.70) {
-            SpeedClass::Brake
-        } else if braking || (!accelerating && ratio < 0.86) {
-            SpeedClass::Coast
-        } else {
-            SpeedClass::Fast
-        }
+        classify_speed(
+            &self.speed_profile,
+            self.speed_profile_ds,
+            self.route.length,
+            s,
+            self.s.trace_straight_speed,
+            self.s.trace_brake_g,
+            self.s.trace_accel_g,
+        )
     }
 
     fn speed_color_at(&mut self, s: f32) -> u32 {
@@ -2358,6 +2424,17 @@ impl NativeMod for GpsHudMod {
             self.cfgs.speed_trace.store(id, Ordering::Relaxed);
             eng.s.speed_trace = cfg.get_bool(id);
         }
+        if let Some(id) = cfg.register_bool(
+            "turn_signs",
+            "Turn signs",
+            "Show the floating 3D turn and keep-left/right signs above turns.",
+            init.turn_signs,
+            Some(on_turn_signs_change),
+            user,
+        ) {
+            self.cfgs.turn_signs.store(id, Ordering::Relaxed);
+            eng.s.turn_signs = cfg.get_bool(id);
+        }
 
         Ok(())
     }
@@ -2903,5 +2980,98 @@ mod tests {
         assert_eq!(marker_fade_step(0.5), 4);
         assert_eq!(marker_fade_step(1.0), 8);
         assert_eq!(marker_fade_step(1.5), 8);
+    }
+
+    /// 150 m straight, a 90 degree left turn of radius `r`, then 150 m straight.
+    fn corner_route_with_radius(r: f32) -> (Route, f32, f32) {
+        let mut pts = vec![V3::new(0.0, 0.0, 0.0)];
+        let mut x = 0.0f32;
+        while x < 150.0 {
+            x += 2.0;
+            pts.push(V3::new(x, 0.0, 0.0));
+        }
+        let arc = std::f32::consts::FRAC_PI_2 * r;
+        let start = 150.0f32;
+        let steps = 24;
+        for k in 1..=steps {
+            let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::FRAC_PI_2 * (k as f32 / steps as f32);
+            pts.push(V3::new(start + r * a.cos(), r + r * a.sin(), 0.0));
+        }
+        let mut y = r;
+        while y < r + 150.0 {
+            y += 2.0;
+            pts.push(V3::new(start + r, y, 0.0));
+        }
+        let mut cum = vec![0.0f32; pts.len()];
+        for i in 1..pts.len() {
+            cum[i] = cum[i - 1] + pts[i - 1].dist2d(pts[i]);
+        }
+        let length = *cum.last().unwrap();
+        let apex = start + arc * 0.5;
+        let dest = *pts.last().unwrap();
+        let route = Route {
+            pts,
+            cum,
+            length,
+            ends_at_dest: true,
+            from_gps: true,
+            to_waypoint: true,
+            dest,
+            id: 1,
+        };
+        (route, apex, start + arc)
+    }
+
+    fn corner_route() -> (Route, f32, f32) {
+        corner_route_with_radius(15.0)
+    }
+
+    #[test]
+    fn speed_profile_marks_braking_and_corner_exit_acceleration() {
+        let (route, apex, exit) = corner_route();
+        let straight = 140.0 / 3.6;
+        let (brake_g, accel_g) = (0.75, 0.35);
+        let profile = build_speed_profile(&route, straight, 0.85, brake_g, accel_g);
+        assert!(profile.len() > 100);
+        let class = |s: f32| {
+            classify_speed(&profile, PROFILE_DS, route.length, s, straight, brake_g, accel_g)
+        };
+
+        // Long straight: fast / green.
+        assert_eq!(class(30.0), SpeedClass::Fast);
+        // Braking zone ahead of the corner: red.
+        assert_eq!(class(apex - 20.0), SpeedClass::Brake);
+        // Sharp corner held at low speed: red.
+        assert_eq!(class(apex), SpeedClass::Brake);
+        // Right after the corner exit the profile is accelerating: green, not orange/red.
+        assert_eq!(class(exit + 6.0), SpeedClass::Fast);
+        assert_eq!(class(exit + 12.0), SpeedClass::Fast);
+        assert_eq!(class(exit + 25.0), SpeedClass::Fast);
+        let i0 = (exit / PROFILE_DS).round() as usize;
+        let i1 = ((exit + 30.0) / PROFILE_DS).round() as usize;
+        assert!(
+            profile[i1.min(profile.len() - 1)] > profile[i0] + 3.0,
+            "speed should build up after the corner"
+        );
+        // Braking is followed by the corner, then acceleration right after the exit.
+        let brake_i = ((apex - 30.0) / PROFILE_DS).round() as usize;
+        let exit_i = (exit / PROFILE_DS).round() as usize;
+        let post_i = ((exit + 6.0) / PROFILE_DS).round() as usize;
+        assert!(profile[exit_i] < profile[brake_i] - 5.0, "corner speed below straight");
+        assert!(profile[post_i] > profile[exit_i], "speed climbs on corner exit");
+    }
+
+    #[test]
+    fn speed_profile_marks_medium_corner_orange() {
+        // Radius ~100 m at 0.85 g gives ~29 m/s, about 0.74 of the 140 km/h straight speed:
+        // neither flat-out green nor a hard red braking/sharp corner.
+        let (route, apex, _) = corner_route_with_radius(100.0);
+        let straight = 140.0 / 3.6;
+        let (brake_g, accel_g) = (0.75, 0.35);
+        let profile = build_speed_profile(&route, straight, 0.85, brake_g, accel_g);
+        let class = |s: f32| {
+            classify_speed(&profile, PROFILE_DS, route.length, s, straight, brake_g, accel_g)
+        };
+        assert_eq!(class(apex), SpeedClass::Coast);
     }
 }

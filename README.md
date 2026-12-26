@@ -8,12 +8,15 @@ Instead of plain route arrows, it draws a **dense, wide, flat ribbon on the asph
 - 🟠 **Orange** = lift / transition
 - 🔴 **Red** = braking / sharp corner
 
-It also keeps the floating turn / keep-left-right signs.
+It also keeps the floating turn / keep-left-right signs, with an option to turn them off.
 
 ## How it works
 
 - Reads the game's own **minimap GPS route** (the same route the minimap uses).
-- Estimates speed/braking zones from the **route geometry ahead** (corner curvature -> target speed -> braking/acceleration profile), so it highlights corners and the destination.
+- Estimates speed/braking zones from the **route geometry ahead**:
+  - corner curvature gives a lateral-grip corner speed limit;
+  - a **backward braking pass** starts red braking zones early enough for each corner and the destination;
+  - a **forward acceleration pass** makes the section after each corner exit green again (speed builds up on corner exit, tapering near straight-line top speed).
 - **Road relief/slope does not affect the trace** — the trace is laid flat at road/asphalt height and only route curves + the destination drive the coloring.
 - This is a driving guide (a GPS-route speed trace), not the game's hidden "perfect racing line" and not real grip/physics.
 
@@ -32,6 +35,8 @@ cargo build --release
 - In-game: **Pause → Settings → PengVIn → Mods → Speed Trace GPS**
   - **Enable** – show/hide the route guide.
   - **Speed trace mode** – ON = colored speed trace (Forza-style). OFF = classic waypoint arrows.
+  - **Turn signs** – ON = floating 3D turn / keep-left-right signs; OFF = hide them (works in both modes).
+    Also `[TurnSigns] Enabled=0/1` in `GpsArrows.ini`.
 
 Default setup is **dense, wide, and at asphalt height**.
 

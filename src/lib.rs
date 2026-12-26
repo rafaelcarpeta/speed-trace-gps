@@ -26,10 +26,10 @@ use crate::natives::{
     draw_light_with_range, entity_model, game_image_base, get_entity_coords, get_entity_speed,
     get_frame_time, get_vehicle_ped_is_using, get_waypoint_coords, ground_at, is_entity_dead,
     is_model_road_vehicle, is_screen_faded_out, is_waypoint_active, marker_create, marker_remove,
-    model_dims, player_ped_id, read_bytes, read_u32, read_u64, world_to_screen,
+    model_dims, player_ped_id, read_bytes, read_u32, read_u64,
 };
 use crate::settings::{
-    COLOR_NAMES, DEFAULT_INI, Settings, color_index_of, format_float_compact,
+    COLOR_LABELS, COLOR_NAMES, DEFAULT_INI, Settings, color_index_of, format_float_compact,
     ini_mtime, ini_write, load_settings,
 };
 
@@ -196,8 +196,6 @@ struct Turn {
     from: f32,
     to: f32,
     keep: bool,
-    angle: f32, // signed turn angle (radians), magnitude = severity
-    uturn: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -219,8 +217,6 @@ struct Placement {
     opacity: f32,
     thick: f32,
     color: u32,
-    angle: f32,
-    uturn: bool,
 }
 
 impl Default for Placement {
@@ -243,8 +239,6 @@ impl Default for Placement {
             opacity: 1.0,
             thick: 1.0,
             color: 0,
-            angle: 0.0,
-            uturn: false,
         }
     }
 }
@@ -256,25 +250,12 @@ enum SpeedClass {
     Fast,
 }
 
-#[derive(Clone, Copy)]
-struct TurnIcon {
-    sx: f32, // normalized screen x [0..1]
-    sy: f32, // normalized screen y [0..1]
-    dist_m: f32,
-    dir: i32,
-    keep: bool,
-    severity: u8, // 0=slight/keep,1=normal,2=sharp,3=uturn
-    alpha: f32,
-}
-
 #[derive(Clone)]
 struct OverlayState {
     debug_line: Option<String>,
     toast_text: String,
     toast_on: bool,
     toast_at: Option<Instant>,
-    turn_icons: Vec<TurnIcon>,
-    icons_ready: bool,
 }
 
 impl Default for OverlayState {
@@ -284,8 +265,6 @@ impl Default for OverlayState {
             toast_text: String::new(),
             toast_on: true,
             toast_at: None,
-            turn_icons: Vec::new(),
-            icons_ready: false,
         }
     }
 }
@@ -315,7 +294,6 @@ struct GpsEngine {
     markers_saved_at: Instant,
     places: Vec<Placement>,
     signs: Vec<Placement>,
-    turn_icons: Vec<TurnIcon>,
 
     route: Route,
     route_id: i32,
@@ -374,7 +352,6 @@ impl GpsEngine {
             markers_saved_at: past,
             places: Vec::new(),
             signs: Vec::new(),
-            turn_icons: Vec::new(),
             route: Route::default(),
             route_id: 0,
             s0: 0.0,
@@ -785,22 +762,11 @@ impl GpsEngine {
             } else {
                 self.places[idx]
             };
-            if p.marker != 0 || p.leaving || (!is_signs && !p.posed) {
+            if p.marker != 0 || p.leaving || !p.posed {
                 continue;
             }
             let fade = if self.s.fade { 0.0 } else { 1.0 };
             let alpha = marker_fade_step(fade);
-
-            // Turn signs are rendered as 2D overlay icons (no 3D marker).
-            if is_signs {
-                let target = &mut self.signs[idx];
-                target.fade = fade;
-                target.alpha = alpha;
-                target.marker = 0;
-                target.posed = true;
-                continue;
-            }
-
             let h = self.marker_at(
                 0,
                 p.pos,
@@ -810,7 +776,11 @@ impl GpsEngine {
                 p.thick,
                 p.opacity * fade,
             );
-            let target = &mut self.places[idx];
+            let target = if is_signs {
+                &mut self.signs[idx]
+            } else {
+                &mut self.places[idx]
+            };
             target.fade = fade;
             target.alpha = alpha;
             target.marker = h;
@@ -838,27 +808,10 @@ impl GpsEngine {
             if p.marker == 0 {
                 if p.leaving {
                     if is_signs {
-                        // 2D sign icons: animate fade-out, then remove.
-                        if !self.s.fade {
-                            self.signs.remove(i);
-                            continue;
-                        }
-                        let fade = (p.fade - step).clamp(0.0, 1.0);
-                        if fade <= 0.0 {
-                            self.signs.remove(i);
-                        } else {
-                            self.signs[i].fade = fade;
-                        }
-                        continue;
+                        self.signs.remove(i);
                     } else {
                         self.places.remove(i);
                     }
-                }
-                if is_signs {
-                    // 2D sign icon fade-in (no 3D marker).
-                    let fade = (p.fade + step).clamp(0.0, 1.0);
-                    self.signs[i].fade = fade;
-                    self.signs[i].alpha = marker_fade_step(fade);
                 }
                 continue;
             }
@@ -957,15 +910,12 @@ impl GpsEngine {
                 out.pop();
             }
             let mid = (start + last) * 0.5;
-            let (ang_mid, h_mid) = self.turn_at(mid).unwrap_or((0.0, V3::ZERO));
-            let incoming = if h_mid.len() > 0.5 {
-                h_mid
-            } else {
+            let incoming = self.turn_at(mid).map(|(_, h)| h).unwrap_or_else(|| {
                 (self.route.point_at(mid)
                     - self.route.point_at((mid - self.s.turn_look).max(0.0)))
                 .flat()
                 .norm()
-            };
+            });
             if incoming.len() > 0.5 {
                 out.push(Turn {
                     s: mid,
@@ -974,8 +924,6 @@ impl GpsEngine {
                     from: start,
                     to: last,
                     keep: false,
-                    angle: ang_mid,
-                    uturn: ang_mid.abs() >= 150.0 * K_DEG,
                 });
             }
         };
@@ -1237,8 +1185,6 @@ impl GpsEngine {
                 from: s,
                 to: s,
                 keep: instr.code == 3,
-                angle: 0.0,
-                uturn: instr.code == 6,
             });
         }
         out.sort_by(|a, b| a.s.total_cmp(&b.s));
@@ -1262,56 +1208,6 @@ impl GpsEngine {
             q.z = gz;
         }
         q
-    }
-
-    fn collect_turn_icons(&self, s0: f32) -> Vec<TurnIcon> {
-        let mut out = Vec::new();
-        if !self.s.turn_signs {
-            return out;
-        }
-        for p in &self.signs {
-            if p.leaving || p.s <= 0.0 {
-                continue;
-            }
-            let world = p.road + V3::new(0.0, 0.0, self.s.sign_height);
-            let Some((sx, sy)) = world_to_screen(self.host, world) else {
-                continue;
-            };
-            // normalized screen coords should be on/near screen
-            if !(-0.1..=1.1).contains(&sx) || !(-0.1..=1.1).contains(&sy) {
-                continue;
-            }
-            let severity = if p.keep {
-                0
-            } else if p.uturn {
-                3
-            } else {
-                let a = p.angle.abs() / K_DEG;
-                if a >= 100.0 {
-                    2
-                } else if a >= 45.0 {
-                    1
-                } else {
-                    0
-                }
-            };
-            let alpha = if self.s.fade { p.fade.clamp(0.0, 1.0) } else { 1.0 };
-            if alpha <= 0.01 {
-                continue;
-            }
-            let dist_m = (p.s - s0).max(0.0);
-            out.push(TurnIcon {
-                sx,
-                sy,
-                dist_m,
-                dir: p.dir,
-                keep: p.keep,
-                severity,
-                alpha,
-            });
-        }
-        // draw nearer turns last? doesn't matter much; keep order stable
-        out
     }
 
     fn update_signs(&mut self, s0: f32, speed_extra: f32) {
@@ -1356,8 +1252,7 @@ impl GpsEngine {
             let c = self.route.point_at(turn.s);
             let moved = c.dist2d(self.signs[i].road) > 2.0
                 || (turn.incoming - self.signs[i].fwd).len() > 0.15
-                || self.signs[i].keep != turn.keep
-                || self.signs[i].uturn != turn.uturn;
+                || self.signs[i].keep != turn.keep;
             self.signs[i].s = turn.s;
             self.signs[i].leaving = false;
             if moved {
@@ -1366,8 +1261,6 @@ impl GpsEngine {
                 p.road = pt;
                 p.fwd = turn.incoming;
                 p.keep = turn.keep;
-                p.angle = turn.angle;
-                p.uturn = turn.uturn;
                 p.color = self.current_route_color();
                 let posed = self.pose_sign(&mut p);
                 if posed && p.marker != 0 {
@@ -1385,13 +1278,8 @@ impl GpsEngine {
             } else if !self.signs[i].posed {
                 let mut p = self.signs[i];
                 p.color = self.current_route_color();
-                p.angle = turn.angle;
-                p.uturn = turn.uturn;
                 let _ = self.pose_sign(&mut p);
                 self.signs[i] = p;
-            } else {
-                self.signs[i].angle = turn.angle;
-                self.signs[i].uturn = turn.uturn;
             }
         }
 
@@ -1401,7 +1289,7 @@ impl GpsEngine {
             if used[i] || self.signs[i].leaving {
                 continue;
             }
-            if !self.s.fade {
+            if self.signs[i].marker == 0 || !self.s.fade {
                 let mut p = self.signs.remove(i);
                 self.release_place(&mut p);
             } else {
@@ -1418,8 +1306,6 @@ impl GpsEngine {
                 s: turn.s,
                 dir: turn.dir,
                 keep: turn.keep,
-                angle: turn.angle,
-                uturn: turn.uturn,
                 scale: self.s.sign_marker_scale,
                 opacity: self.s.sign_marker_opacity,
                 road: pt,
@@ -2106,9 +1992,6 @@ impl GpsEngine {
             }
         }
 
-        // Collect 2D turn icon screen positions for overlay rendering.
-        self.turn_icons = self.collect_turn_icons(s0);
-
         lap(4, &mut self.section_ms);
 
         let signs_str = if self.s.turn_signs {
@@ -2593,82 +2476,8 @@ impl NativeMod for GpsHudMod {
     }
 
     fn overlay(&self, surface: &Overlay) {
-        // Clone before taking the overlay lock: tick() holds the engine lock
-        // while taking the overlay lock, so the opposite order here deadlocks.
-        let turn_icons = self
-            .engine
-            .lock()
-            .ok()
-            .map(|e| e.turn_icons.clone())
-            .unwrap_or_default();
-        let mut ov = match self.overlay.lock() {
-            Ok(v) => v,
-            Err(_) => return,
-        };
+        let Ok(ov) = self.overlay.lock() else { return };
         let s = (surface.height / 1080.0).clamp(0.75, 2.0);
-
-        // Lazy-load embedded turn icons into overlay image cache.
-        if !ov.icons_ready {
-            static TURN_LEFT: &[u8] = include_bytes!("../assets/turn_left.png");
-            static TURN_RIGHT: &[u8] = include_bytes!("../assets/turn_right.png");
-            static KEEP_LEFT: &[u8] = include_bytes!("../assets/keep_left.png");
-            static KEEP_RIGHT: &[u8] = include_bytes!("../assets/keep_right.png");
-            static SHARP_LEFT: &[u8] = include_bytes!("../assets/sharp_left.png");
-            static SHARP_RIGHT: &[u8] = include_bytes!("../assets/sharp_right.png");
-            static UTURN_LEFT: &[u8] = include_bytes!("../assets/uturn_left.png");
-            static UTURN_RIGHT: &[u8] = include_bytes!("../assets/uturn_right.png");
-            for (name, bytes) in [
-                ("turn_left.png", TURN_LEFT),
-                ("turn_right.png", TURN_RIGHT),
-                ("keep_left.png", KEEP_LEFT),
-                ("keep_right.png", KEEP_RIGHT),
-                ("sharp_left.png", SHARP_LEFT),
-                ("sharp_right.png", SHARP_RIGHT),
-                ("uturn_left.png", UTURN_LEFT),
-                ("uturn_right.png", UTURN_RIGHT),
-            ] {
-                let key = joaat(name) as u64 | ((joaat("speed-trace-gps") as u64) << 32);
-                let _ = surface.image_load_memory(key, bytes);
-            }
-            ov.icons_ready = true;
-        }
-
-        // 2D turn direction icons (projected from 3D turn points).
-        for icon in &turn_icons {
-            let x = icon.sx * surface.width;
-            let y = icon.sy * surface.height;
-            // Skip if far outside viewport.
-            if x < -120.0 || y < -120.0 || x > surface.width + 120.0 || y > surface.height + 120.0 {
-                continue;
-            }
-            let name = match (icon.keep, icon.severity, icon.dir >= 0) {
-                (true, _, true) => "keep_right.png",
-                (true, _, false) => "keep_left.png",
-                (false, 3, true) => "uturn_right.png",
-                (false, 3, false) => "uturn_left.png",
-                (false, 2, true) => "sharp_right.png",
-                (false, 2, false) => "sharp_left.png",
-                (false, _, true) => "turn_right.png",
-                (false, _, false) => "turn_left.png",
-            };
-            let key = joaat(name) as u64 | ((joaat("speed-trace-gps") as u64) << 32);
-            // Scale icon by distance (closer = bigger), clamped.
-            let dist = icon.dist_m.clamp(5.0, 180.0);
-            let t = (dist - 5.0) / (180.0 - 5.0);
-            let size = (72.0 - t * 32.0) * s; // 72..40 px scaled
-            let alpha = icon.alpha.clamp(0.0, 1.0);
-            let tint = [1.0, 1.0, 1.0, alpha];
-            let _ = surface.image_draw_memory(key, x - size * 0.5, y - size * 0.5, size, size, tint, false);
-
-            // Small distance label under icon.
-            let label = format!("{:.0} m", icon.dist_m);
-            let scale_txt = 0.58 * s;
-            let (tw, th) = surface.measure(&label, scale_txt);
-            let lx = x - tw * 0.5;
-            let ly = y + size * 0.5 + 2.0 * s;
-            surface.rect(lx - 4.0 * s, ly - 1.0 * s, tw + 8.0 * s, th + 4.0 * s, [0.0, 0.0, 0.0, 0.45 * alpha], 4.0 * s);
-            surface.text(lx, ly, &label, scale_txt, [1.0, 1.0, 1.0, 0.95 * alpha], 0);
-        }
 
         // Brief toggle status toast pill near top-center.
         if let Some(at) = ov.toast_at {

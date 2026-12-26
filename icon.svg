@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0.4" y2="1">
+      <stop offset="0%" stop-color="#2a2f3a"/>
+      <stop offset="100%" stop-color="#14171d"/>
+    </linearGradient>
+    <linearGradient id="road" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#4a4f5a"/>
+      <stop offset="100%" stop-color="#2f343d"/>
+    </linearGradient>
+    <filter id="glow" x="-10%" y="-5%" width="130%" height="115%">
+      <feGaussianBlur stdDeviation="1.2" result="b"/>
+      <feMerge>
+        <feMergeNode in="b"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- background -->
+  <rect x="2" y="2" width="44" height="44" rx="10" fill="url(#bg)"/>
+  <rect x="2" y="2" width="44" height="44" rx="10" fill="none" stroke="#3a3f4a" stroke-width="1"/>
+
+  <!-- road -->
+  <path d="M16 6 L32 6 L42 42 L6 42 Z" fill="url(#road)"/>
+  <!-- road edges -->
+  <line x1="16.6" y1="7" x2="7.2" y2="41" stroke="#8a8f98" stroke-width="1.2" stroke-linecap="round"/>
+  <line x1="31.4" y1="7" x2="40.8" y2="41" stroke="#8a8f98" stroke-width="1.2" stroke-linecap="round"/>
+  <!-- dashed lane markers -->
+  <g stroke="#7a7f88" stroke-width="1" stroke-linecap="round" stroke-dasharray="2.5 2.5" opacity="0.7">
+    <line x1="20.8" y1="8" x2="14.2" y2="40"/>
+    <line x1="27.2" y1="8" x2="33.8" y2="40"/>
+  </g>
+
+  <!-- speed trace (colored racing line) -->
+  <g filter="url(#glow)" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="3.4">
+    <!-- red: braking into the turn (far/top) -->
+    <path d="M24 8.5 C24 11, 25 13, 27.2 16" stroke="#ff4b5c"/>
+    <!-- orange: lift / transition -->
+    <path d="M27.2 16 C29.2 18.8, 29.8 21.5, 28.2 25" stroke="#ffb02e"/>
+    <!-- green: accelerate / fast (near/bottom) -->
+    <path d="M28.2 25 C26.2 29.5, 24.6 34, 24 40.5" stroke="#39d96c"/>
+  </g>
+
+  <!-- chevron arrows on the trace -->
+  <g fill="none" stroke="#14171d" stroke-width="0.8" stroke-linecap="round" stroke-linejoin="round" opacity="0.55">
+    <path d="M22.2 36.5 L24 38.5 L25.8 36.5"/>
+    <path d="M25.8 27.5 L27.4 29.8 L29.6 28.8"/>
+    <path d="M26.2 18.8 L27.8 20.8 L29.8 19.8"/>
+    <path d="M23.2 12.2 L24.6 14.2 L26.4 13.2"/>
+  </g>
+</svg>

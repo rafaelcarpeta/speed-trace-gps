@@ -8,7 +8,7 @@ Instead of plain route arrows, it draws a **dense, wide, flat ribbon on the asph
 - 🟠 **Orange** = lift / transition
 - 🔴 **Red** = braking / sharp corner
 
-It also keeps the floating turn / keep-left-right signs.
+It also shows **2D turn-direction icons** on screen for upcoming turns (left/right, sharp, keep, U-turn) instead of 3D floating arrows.
 
 ## How it works
 

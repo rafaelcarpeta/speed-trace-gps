@@ -21,6 +21,7 @@ const N_GET_GROUND_Z_AND_NORMAL: u64 = 0x9CE6_1954_D5D6_3565;
 const N_GET_MODEL_DIMENSIONS: u64 = 0x2FAB_5818_2347_222A;
 const N_CREATE_MARKER: u64 = 0x3EE3_A8ED_B00C_611A;
 const N_REMOVE_MARKER: u64 = 0xAD5D_E3C4_D6CD_6A2C;
+const N_GET_SCREEN_COORD_FROM_WORLD: u64 = 0x3374_F139_34AF_2850;
 
 const NOT_ROAD_NATIVES: [u64; 5] = [
     0xA48B_C4EA_8663_0383, // BOAT
@@ -272,4 +273,26 @@ pub fn marker_remove(host: Host, handle: i32) {
     unsafe {
         host.natives().call_void(N_REMOVE_MARKER, &[handle as u64]);
     }
+}
+
+/// Project a world position to normalized screen coords ([0..1], [0..1]).
+/// Returns `None` when the point is behind the camera / off-screen.
+pub fn world_to_screen(host: Host, pos: V3) -> Option<(f32, f32)> {
+    let mut bx = AlignedBuf::zeroed();
+    let mut by = AlignedBuf::zeroed();
+    let c = pos.to_cells();
+    let r = unsafe {
+        host.natives().call::<1>(
+            N_GET_SCREEN_COORD_FROM_WORLD,
+            &[c[0], c[1], (&raw mut bx) as u64, (&raw mut by) as u64],
+        )
+    }?;
+    if (r[0] & 0xFF) == 0 {
+        return None;
+    }
+    let (sx, sy) = (bx.f(0), by.f(0));
+    if !sx.is_finite() || !sy.is_finite() {
+        return None;
+    }
+    Some((sx, sy))
 }

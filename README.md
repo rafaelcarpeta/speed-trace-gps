@@ -19,11 +19,11 @@ It also keeps the floating turn / keep-left-right signs.
 
 ## Install
 
-Copy the built `libgps_hud.so` and `mod.toml` to your PengVIn mods folder (same as other PengVIn native mods), or build from source:
+Copy the built `libspeed_trace_gps.so` and `mod.toml` to your PengVIn mods folder (same as other PengVIn native mods), or build from source:
 
 ```bash
 cargo build --release
-# output: target/release/libgps_hud.so
+# output: target/release/libspeed_trace_gps.so
 ```
 
 ## Controls & config

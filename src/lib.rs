@@ -685,8 +685,7 @@ impl GpsEngine {
             None => (false, V3::new(0.0, 0.0, 1.0)),
         };
         if self.speed_trace_active() {
-            // Keep the trace flat to the road surface height but ignore slope/relief tilt.
-            // Only route curves and the destination affect the trace.
+            // Keep the trace laid flat (ignore road slope/relief tilt) but follow road height.
             n = V3::new(0.0, 0.0, 1.0);
         } else if n.z < 0.7 {
             n = V3::new(0.0, 0.0, 1.0);
@@ -1899,12 +1898,8 @@ impl GpsEngine {
                     self.arrow_step((b_s - self.spacing).max(0.0))
                 };
             while prev >= lo && kept < max_count {
-                // In speed-trace mode ignore route elevation/slope delta: only curves + destination matter.
-                let expected_z = if trace_mode {
-                    b_z
-                } else {
-                    b_z + self.route.point_at(prev).z - self.route.point_at(b_s).z
-                };
+                let expected_z =
+                    b_z + self.route.point_at(prev).z - self.route.point_at(b_s).z;
                 let color = if trace_mode {
                     self.speed_color_at(prev)
                 } else {
@@ -1926,12 +1921,8 @@ impl GpsEngine {
         }
 
         while next <= end && kept < max_count {
-            // In speed-trace mode ignore route elevation/slope delta: only curves + destination matter.
-            let expected_z = if trace_mode {
-                ref_z
-            } else {
-                ref_z + self.route.point_at(next).z - self.route.point_at(ref_s).z
-            };
+            let expected_z =
+                ref_z + self.route.point_at(next).z - self.route.point_at(ref_s).z;
             let color = if trace_mode {
                 self.speed_color_at(next)
             } else {

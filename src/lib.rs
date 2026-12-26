@@ -2593,6 +2593,14 @@ impl NativeMod for GpsHudMod {
     }
 
     fn overlay(&self, surface: &Overlay) {
+        // Clone before taking the overlay lock: tick() holds the engine lock
+        // while taking the overlay lock, so the opposite order here deadlocks.
+        let turn_icons = self
+            .engine
+            .lock()
+            .ok()
+            .map(|e| e.turn_icons.clone())
+            .unwrap_or_default();
         let mut ov = match self.overlay.lock() {
             Ok(v) => v,
             Err(_) => return,
@@ -2626,7 +2634,6 @@ impl NativeMod for GpsHudMod {
         }
 
         // 2D turn direction icons (projected from 3D turn points).
-        let turn_icons = self.engine.lock().ok().map(|e| e.turn_icons.clone()).unwrap_or_default();
         for icon in &turn_icons {
             let x = icon.sx * surface.width;
             let y = icon.sy * surface.height;

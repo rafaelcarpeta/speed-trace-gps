@@ -1,0 +1,6 @@
+name = "Speed Trace GPS"
+version = "1.0.0"
+author = "GpsArrows / speed-trace fork"
+description = "Forza-style colored speed trace on the road along the minimap GPS route (green fast, orange lift, red braking). F7 toggles."
+library = "libgps_hud.so"
+enabled = false

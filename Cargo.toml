@@ -10,7 +10,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-pengvin-mod = { path = "sdk/pengvin-mod" }
+pengvin-mod = { path = "../sdk/pengvin-mod" }
 
 [profile.quick]
 inherits = "release"

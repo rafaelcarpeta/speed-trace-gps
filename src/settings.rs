@@ -52,7 +52,7 @@ ArriveDistance=20       ; hide the arrows this close to the waypoint
 
 [Arrows]
 ; the arrows are the game's glowing race chevrons, lying on the road
-Height=0.01             ; the arrow's bottom above the road (kept at asphalt height)
+Height=0.08             ; the arrow's bottom above the road (slightly above asphalt to avoid clipping)
 Sink=0                  ; share of the arrow's thickness pushed into the road (0..0.9)
 Spacing=18              ; metres between arrows ...
 SpacingSeconds=0.8      ; ... or at speed, this many seconds of driving (0: always Spacing)
@@ -188,7 +188,7 @@ impl Default for Settings {
             debug: false,
             road_only: true,
             arrive_distance: 20.0,
-            height: 0.01, // keep the trace close to the asphalt
+            height: 0.08, // slightly above asphalt to avoid clipping/z-fighting
             sink: 0.0,
             spacing: 18.0,
             min_distance: 15.0,
@@ -517,7 +517,7 @@ pub fn load_settings(path: &Path) -> (Settings, Option<SystemTime>, Vec<String>)
         );
     }
 
-    s.height = ini.f32("Arrows", "Height", 0.01);
+    s.height = ini.f32("Arrows", "Height", 0.08);
     s.sink = ini.f32("Arrows", "Sink", 0.0).clamp(0.0, 0.9);
     s.spacing = ini.f32("Arrows", "Spacing", 18.0).max(2.0);
     s.spacing_seconds = ini.f32("Arrows", "SpacingSeconds", 0.8).clamp(0.0, 5.0);

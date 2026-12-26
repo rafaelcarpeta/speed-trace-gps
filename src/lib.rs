@@ -642,7 +642,13 @@ impl GpsEngine {
         }
         let mut centre = p.rot.apply(scale_v(anchor));
         centre = centre - n * centre.dot(n);
-        p.pos = p.road - centre + n * (-lo - (hi - lo) * self.s.sink + self.s.height);
+        // Speed trace: keep a bit more clearance to avoid z-fighting/clipping with asphalt.
+        let height = if self.speed_trace_active() {
+            self.s.height.max(0.08)
+        } else {
+            self.s.height
+        };
+        p.pos = p.road - centre + n * (-lo - (hi - lo) * self.s.sink + height);
         p.posed = true;
         true
     }

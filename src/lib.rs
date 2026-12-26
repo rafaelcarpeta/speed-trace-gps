@@ -785,7 +785,7 @@ impl GpsEngine {
             } else {
                 self.places[idx]
             };
-            if p.marker != 0 || p.leaving || !p.posed {
+            if p.marker != 0 || p.leaving || (!is_signs && !p.posed) {
                 continue;
             }
             let fade = if self.s.fade { 0.0 } else { 1.0 };
@@ -797,6 +797,7 @@ impl GpsEngine {
                 target.fade = fade;
                 target.alpha = alpha;
                 target.marker = 0;
+                target.posed = true;
                 continue;
             }
 

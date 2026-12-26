@@ -1,7 +1,7 @@
 [package]
 name = "speed-trace-gps"
 description = "Race-style colored speed trace along the minimap GPS route for PengVIn native Linux Mod ABI v1"
-version = "1.0.0"
+version = "1.1.0"
 authors = ["rafaelcarpeta"]
 edition = "2024"
 license = "MIT"

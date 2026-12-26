@@ -23,10 +23,11 @@ use pengvin_mod::{Host, LogLevel, NativeMod, declare_mod};
 
 use crate::math::{Entity, K_DEG, M3, V3, joaat, orientation_for, signed_turn};
 use crate::natives::{
-    draw_light_with_range, entity_model, game_image_base, get_entity_coords, get_entity_speed,
-    get_frame_time, get_vehicle_ped_is_using, get_waypoint_coords, ground_at, is_entity_dead,
-    is_model_road_vehicle, is_screen_faded_out, is_waypoint_active, marker_create, marker_remove,
-    model_dims, player_ped_id, read_bytes, read_u32, read_u64,
+    closest_vehicle_near, draw_light_with_range, entity_exists, entity_model, game_image_base,
+    get_entity_coords, get_entity_speed, get_frame_time, get_vehicle_ped_is_using,
+    get_waypoint_coords, ground_at, is_entity_dead, is_model_road_vehicle, is_screen_faded_out,
+    is_waypoint_active, marker_create, marker_remove, model_dims, player_ped_id, read_bytes,
+    read_u32, read_u64, TrafficNatives,
 };
 use crate::settings::{
     COLOR_LABELS, COLOR_NAMES, DEFAULT_INI, Settings, color_index_of, format_float_compact,
@@ -392,6 +393,12 @@ enum SpeedClass {
     Fast,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct TrafficObstacle {
+    s: f32,
+    speed: f32,
+}
+
 #[derive(Clone)]
 struct OverlayState {
     debug_line: Option<String>,
@@ -466,6 +473,12 @@ struct GpsEngine {
     speed_profile_sig: u64,
     speed_profile_ds: f32,
 
+    // Traffic vehicle detection (dynamic obstacle on route).
+    traffic_natives: TrafficNatives,
+    traffic_candidate: Option<TrafficObstacle>,
+    traffic_scan_at: Instant,
+    traffic_speed_profile: Vec<f32>,
+
     started: bool,
     needs_refresh: bool,
     last_ini_check: Instant,
@@ -519,6 +532,11 @@ impl GpsEngine {
             speed_profile_route: -1,
             speed_profile_sig: 0,
             speed_profile_ds: 0.0,
+
+            traffic_natives: TrafficNatives::default(),
+            traffic_candidate: None,
+            traffic_scan_at: past,
+            traffic_speed_profile: Vec::new(),
 
             started: false,
             needs_refresh: false,
@@ -1202,9 +1220,163 @@ impl GpsEngine {
         self.speed_profile_ds = PROFILE_DS;
     }
 
+    fn scan_traffic_obstacle(&self, s0: f32, own_vehicle: Entity) -> Option<TrafficObstacle> {
+        let nat = &self.traffic_natives;
+        if !nat.available || self.route.pts.len() < 3 {
+            return None;
+        }
+
+        let max_ahead = (self.s.max_distance + self.speed_extra).min(self.s.speed_max_distance);
+        let lookahead = max_ahead.max(40.0).min(140.0);
+        let end = (s0 + lookahead).min(self.route.length - 2.0);
+        if end <= s0 + 5.0 {
+            return None;
+        }
+
+        let mut best: Option<TrafficObstacle> = None;
+        let mut seen: [Entity; 8] = [Entity::NONE; 8];
+        let mut seen_n = 0usize;
+
+        // Probe a few points along the route ahead for the closest vehicle.
+        let mut probe_s = s0 + 6.0;
+        while probe_s <= end {
+            let p = self.route.point_at(probe_s);
+            let ent = closest_vehicle_near(self.host, nat, p, 4.5, 0, 70);
+            probe_s += 10.0;
+
+            if !ent.valid() || ent == own_vehicle {
+                continue;
+            }
+            if seen[..seen_n].contains(&ent) {
+                continue;
+            }
+            if seen_n < seen.len() {
+                seen[seen_n] = ent;
+                seen_n += 1;
+            }
+
+            if !entity_exists(self.host, nat, ent) || is_entity_dead(self.host, ent) {
+                continue;
+            }
+
+            let pos = get_entity_coords(self.host, ent);
+            let (vs, off) = self.route.project(pos, (s0 - 5.0).max(0.0), end + 20.0);
+            if off > 3.0 {
+                continue; // not on the same path / collision line
+            }
+            let ahead = vs - s0;
+            if ahead < 3.0 || ahead > lookahead + 10.0 {
+                continue;
+            }
+
+            let v_target = get_entity_speed(self.host, ent).max(0.0);
+            let obs = TrafficObstacle { s: vs, speed: v_target };
+            let closer = match best {
+                Some(b) => obs.s < b.s,
+                None => true,
+            };
+            if closer {
+                best = Some(obs);
+            }
+        }
+
+        best
+    }
+
+    fn imminent_traffic_obstacle(&self, s0: f32, own_speed: f32) -> Option<TrafficObstacle> {
+        let obs = self.traffic_candidate?;
+        let d = obs.s - s0;
+        let v = own_speed.max(0.0);
+        let vt = obs.speed.max(0.0);
+        let closing = v - vt;
+        if d <= 1.0 || d > 160.0 || closing <= 0.5 {
+            return None;
+        }
+        let brake_a = (self.s.trace_brake_g.max(0.2) * 9.81).max(0.5);
+        let d_need = (v * v - vt * vt).max(0.0) / (2.0 * brake_a);
+        let margin = 3.0 + v * 0.25;
+        if d <= d_need + margin {
+            Some(obs)
+        } else {
+            None
+        }
+    }
+
+    fn update_traffic(&mut self, s0: f32, own_speed: f32, own_vehicle: Entity, trace_mode: bool) {
+        self.traffic_speed_profile.clear();
+        if !trace_mode || self.route.pts.len() < 3 {
+            self.traffic_candidate = None;
+            return;
+        }
+
+        self.traffic_natives.resolve(self.host);
+        if !self.traffic_natives.available {
+            self.traffic_candidate = None;
+            return;
+        }
+
+        let now = Instant::now();
+        if now.duration_since(self.traffic_scan_at) >= Duration::from_millis(250) {
+            self.traffic_scan_at = now;
+            self.traffic_candidate = self.scan_traffic_obstacle(s0, own_vehicle);
+        } else if let Some(obs) = self.traffic_candidate {
+            // Drop stale candidate once it is no longer ahead of us.
+            if obs.s <= s0 - 5.0 || obs.s > self.route.length + 5.0 {
+                self.traffic_candidate = None;
+            }
+        }
+
+        let Some(obs) = self.imminent_traffic_obstacle(s0, own_speed) else {
+            return;
+        };
+
+        self.ensure_speed_profile();
+        if self.speed_profile.is_empty() {
+            return;
+        }
+
+        // Copy geometry profile and impose the traffic obstacle speed limit, then
+        // propagate braking backward so the red zone starts at the right distance.
+        let mut v = self.speed_profile.clone();
+        let n = v.len();
+        if n < 3 {
+            return;
+        }
+        let ds = self.speed_profile_ds.max(0.2);
+        let brake_a = (self.s.trace_brake_g.max(0.2) * 9.81).max(0.5);
+        let obs_idx = ((obs.s.clamp(0.0, self.route.length)) / ds).round() as usize;
+        let obs_idx = obs_idx.min(n - 1);
+        let v_obs = obs.speed.max(0.0);
+
+        // Cap a small window around the obstacle (vehicle body length).
+        let half = ((4.0 / ds).ceil() as usize).max(1);
+        let lo = obs_idx.saturating_sub(half);
+        let hi = (obs_idx + half).min(n - 1);
+        for item in v.iter_mut().take(hi + 1).skip(lo) {
+            if *item > v_obs {
+                *item = v_obs;
+            }
+        }
+
+        // Backward pass: brake early enough for the traffic obstacle.
+        for i in (0..obs_idx.min(n - 1)).rev() {
+            let allowed = (v[i + 1] * v[i + 1] + 2.0 * brake_a * ds).sqrt();
+            if v[i] > allowed {
+                v[i] = allowed;
+            }
+        }
+
+        self.traffic_speed_profile = v;
+    }
+
     fn speed_class_at(&self, s: f32) -> SpeedClass {
+        let profile = if self.traffic_speed_profile.is_empty() {
+            &self.speed_profile
+        } else {
+            &self.traffic_speed_profile
+        };
         classify_speed(
-            &self.speed_profile,
+            profile,
             self.speed_profile_ds,
             self.route.length,
             s,
@@ -1804,6 +1976,9 @@ impl GpsEngine {
                     .max(0.0) as usize;
             (self.spacing, ((nominal as f32 * 1.6).ceil() as usize).min(30))
         };
+
+        self.update_traffic(s0, speed, veh, trace_mode);
+
         let end = (s0 + max_dist).min(if self.route.ends_at_dest {
             self.route.length - 3.0
         } else {

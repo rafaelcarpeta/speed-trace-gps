@@ -1,6 +1,7 @@
 name = "Speed Trace GPS"
 version = "1.0.0"
-author = "GpsArrows / speed-trace fork"
-description = "Forza-style colored speed trace on the road along the minimap GPS route (green fast, orange lift, red braking). F7 toggles."
+author = "rafaelcarpeta (fork of GpsArrows)"
+description = "Draws a colored speed trace along the minimap GPS route (green fast, orange lift, red braking) with optional turn signs. F7 toggles."
 library = "libspeed_trace_gps.so"
+abi = "1.2"
 enabled = false

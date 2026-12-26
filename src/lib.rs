@@ -1456,7 +1456,11 @@ impl GpsEngine {
                 + (self.s.sign_max_distance + speed_extra).min(self.s.speed_max_distance + 100.0);
             if self.s.signs_from_game && self.route.from_gps && self.gps_instr_ok {
                 turns = self.instruction_turns(lo, hi);
-            } else {
+            }
+            // The game sometimes exposes no usable directions for the active route
+            // (empty list, or only straight/arrive entries). Fall back to route
+            // geometry so turns still get their 3D signs.
+            if turns.is_empty() {
                 for t in self.find_turns(lo - 2.0 * self.s.turn_look, hi + 2.0 * self.s.turn_look) {
                     if t.s >= lo && t.s <= hi {
                         turns.push(t);

@@ -1899,8 +1899,12 @@ impl GpsEngine {
                     self.arrow_step((b_s - self.spacing).max(0.0))
                 };
             while prev >= lo && kept < max_count {
-                let expected_z =
-                    b_z + self.route.point_at(prev).z - self.route.point_at(b_s).z;
+                // In speed-trace mode ignore route elevation/slope delta: only curves + destination matter.
+                let expected_z = if trace_mode {
+                    b_z
+                } else {
+                    b_z + self.route.point_at(prev).z - self.route.point_at(b_s).z
+                };
                 let color = if trace_mode {
                     self.speed_color_at(prev)
                 } else {
@@ -1922,8 +1926,12 @@ impl GpsEngine {
         }
 
         while next <= end && kept < max_count {
-            let expected_z =
-                ref_z + self.route.point_at(next).z - self.route.point_at(ref_s).z;
+            // In speed-trace mode ignore route elevation/slope delta: only curves + destination matter.
+            let expected_z = if trace_mode {
+                ref_z
+            } else {
+                ref_z + self.route.point_at(next).z - self.route.point_at(ref_s).z
+            };
             let color = if trace_mode {
                 self.speed_color_at(next)
             } else {
@@ -2325,22 +2333,16 @@ impl NativeMod for GpsHudMod {
             .consume(false)
             .on_trigger(on_toggle_gps, user);
 
-        let _ = host
-            .actions()
-            .action("toggle_debug", "Toggle GPS debug bar")
-            .description("Shows or hides the GPS HUD diagnostic overlay bar.")
-            .default_key(KeyChord::key(init.debug_key))
-            .consume(false)
-            .on_trigger(on_toggle_debug, user);
+
 
         let cfg = host.config();
         let mut eng = self.engine.lock().unwrap_or_else(|e| e.into_inner());
 
-        // General
+        // Simple config: enable/disable + mode (speed trace OR waypoint arrows).
         if let Some(id) = cfg.register_bool(
             "enabled",
-            "Enable GPS HUD",
-            "Shows 3D GPS route chevrons and turn signs along the minimap route.",
+            "Enable",
+            "Show or hide the route guide on the road.",
             init.enabled,
             Some(on_enabled_change),
             user,
@@ -2349,300 +2351,9 @@ impl NativeMod for GpsHudMod {
             eng.s.enabled = cfg.get_bool(id);
         }
         if let Some(id) = cfg.register_bool(
-            "road_vehicles_only",
-            "Road vehicles only",
-            "Hide GPS arrows in boats, jet skis, helicopters, planes, and trains.",
-            init.road_only,
-            Some(on_road_only_change),
-            user,
-        ) {
-            self.cfgs.road_only.store(id, Ordering::Relaxed);
-            eng.s.road_only = cfg.get_bool(id);
-        }
-        if let Some(id) = cfg.register_bool(
-            "debug",
-            "Debug overlay",
-            "Show bottom GPS diagnostic bar and periodic log summary.",
-            init.debug,
-            Some(on_debug_change),
-            user,
-        ) {
-            self.cfgs.debug.store(id, Ordering::Relaxed);
-            eng.s.debug = cfg.get_bool(id);
-        }
-
-        // Road chevrons
-        if let Some(id) = cfg.register_float(
-            "marker_scale",
-            "Chevron size",
-            "Size of the race chevrons on the road (1.0 = default race chevron size).",
-            f64::from(init.arrow_marker_scale.clamp(0.5, 5.0)),
-            0.5,
-            5.0,
-            0.1,
-            Some(on_marker_scale_change),
-            user,
-        ) {
-            self.cfgs.marker_scale.store(id, Ordering::Relaxed);
-            let v = cfg.get_float(id) as f32;
-            if v.is_finite() {
-                eng.s.arrow_marker_scale = v.clamp(0.2, 10.0);
-            }
-        }
-        if let Some(id) = cfg.register_float(
-            "marker_opacity",
-            "Chevron opacity",
-            "How opaque the road chevrons are (0.1 to 1.0).",
-            f64::from(init.arrow_marker_opacity.clamp(0.1, 1.0)),
-            0.1,
-            1.0,
-            0.05,
-            Some(on_marker_opacity_change),
-            user,
-        ) {
-            self.cfgs.marker_opacity.store(id, Ordering::Relaxed);
-            let v = cfg.get_float(id) as f32;
-            if v.is_finite() {
-                eng.s.arrow_marker_opacity = v.clamp(0.0, 1.0);
-            }
-        }
-        if let Some(id) = cfg.register_float(
-            "marker_thickness",
-            "Chevron thickness",
-            "Thickness share of the chevron. Lower values sit flatter on the road.",
-            f64::from(init.arrow_marker_thickness.clamp(0.05, 1.0)),
-            0.05,
-            1.0,
-            0.05,
-            Some(on_marker_thickness_change),
-            user,
-        ) {
-            self.cfgs.marker_thickness.store(id, Ordering::Relaxed);
-            let v = cfg.get_float(id) as f32;
-            if v.is_finite() {
-                eng.s.arrow_marker_thickness = v.clamp(0.05, 1.0);
-            }
-        }
-        if let Some(id) = cfg.register_int(
-            "marker_tilt",
-            "Chevron tilt (deg)",
-            "Degrees the road chevrons lean back toward you, tip up.",
-            init.arrow_marker_tilt.round().clamp(0.0, 80.0) as i64,
-            0,
-            80,
-            5,
-            Some(on_marker_tilt_change),
-            user,
-        ) {
-            self.cfgs.marker_tilt.store(id, Ordering::Relaxed);
-            eng.s.arrow_marker_tilt = (cfg.get_int(id) as f32).clamp(0.0, 80.0);
-        }
-
-        // Waypoint colour
-        {
-            let custom_label = eng
-                .custom_waypoint_color
-                .as_ref()
-                .map(|c| format!("Other: {c}"));
-            let mut opts: Vec<&str> = COLOR_LABELS.to_vec();
-            let def_idx = match color_index_of(&init.waypoint_color) {
-                Some(i) => i as u32,
-                None => {
-                    if let Some(ref lbl) = custom_label {
-                        opts.push(lbl.as_str());
-                        COLOR_LABELS.len() as u32
-                    } else {
-                        0
-                    }
-                }
-            };
-            if let Some(id) = cfg.register_choice(
-                "waypoint_color",
-                "Colour to waypoint",
-                "Chevron colour on the way to your map waypoint.",
-                &opts,
-                def_idx,
-                Some(on_waypoint_color_change),
-                user,
-            ) {
-                self.cfgs.waypoint_color.store(id, Ordering::Relaxed);
-                let idx = cfg.get_choice(id) as usize;
-                let chosen = COLOR_NAMES
-                    .get(idx)
-                    .copied()
-                    .map(str::to_owned)
-                    .or_else(|| eng.custom_waypoint_color.clone())
-                    .unwrap_or_else(|| "COLOR_PERSONAL".to_owned());
-                eng.s.waypoint_color_hash = joaat(&chosen);
-                eng.s.waypoint_color = chosen;
-            }
-        }
-
-        // Mission colour
-        {
-            let custom_label = eng
-                .custom_mission_color
-                .as_ref()
-                .map(|c| format!("Other: {c}"));
-            let mut opts: Vec<&str> = COLOR_LABELS.to_vec();
-            let def_idx = match color_index_of(&init.mission_color) {
-                Some(i) => i as u32,
-                None => {
-                    if let Some(ref lbl) = custom_label {
-                        opts.push(lbl.as_str());
-                        COLOR_LABELS.len() as u32
-                    } else {
-                        1
-                    }
-                }
-            };
-            if let Some(id) = cfg.register_choice(
-                "mission_color",
-                "Colour on missions",
-                "Chevron colour on the game's own routes, such as missions.",
-                &opts,
-                def_idx,
-                Some(on_mission_color_change),
-                user,
-            ) {
-                self.cfgs.mission_color.store(id, Ordering::Relaxed);
-                let idx = cfg.get_choice(id) as usize;
-                let chosen = COLOR_NAMES
-                    .get(idx)
-                    .copied()
-                    .map(str::to_owned)
-                    .or_else(|| eng.custom_mission_color.clone())
-                    .unwrap_or_else(|| "COLOR_PINK".to_owned());
-                eng.s.mission_color_hash = joaat(&chosen);
-                eng.s.mission_color = chosen;
-            }
-        }
-
-        if let Some(id) = cfg.register_float(
-            "spacing",
-            "Arrow spacing (m)",
-            "Base distance in metres between consecutive road arrows when slow.",
-            f64::from(init.spacing.clamp(4.0, 60.0)),
-            4.0,
-            60.0,
-            1.0,
-            Some(on_spacing_change),
-            user,
-        ) {
-            self.cfgs.spacing.store(id, Ordering::Relaxed);
-            let v = cfg.get_float(id) as f32;
-            if v.is_finite() {
-                eng.s.spacing = v.clamp(2.0, 60.0);
-            }
-        }
-        if let Some(id) = cfg.register_float(
-            "spacing_seconds",
-            "Spacing at speed (s)",
-            "At speed, seconds of driving between arrows (0 = always use fixed spacing).",
-            f64::from(init.spacing_seconds.clamp(0.0, 3.0)),
-            0.0,
-            3.0,
-            0.1,
-            Some(on_spacing_seconds_change),
-            user,
-        ) {
-            self.cfgs.spacing_seconds.store(id, Ordering::Relaxed);
-            let v = cfg.get_float(id) as f32;
-            if v.is_finite() {
-                eng.s.spacing_seconds = v.clamp(0.0, 5.0);
-            }
-        }
-        if let Some(id) = cfg.register_int(
-            "min_distance",
-            "Nearest arrow (m)",
-            "No arrows closer to the car than this distance.",
-            init.min_distance.round().clamp(0.0, 60.0) as i64,
-            0,
-            60,
-            1,
-            Some(on_min_distance_change),
-            user,
-        ) {
-            self.cfgs.min_distance.store(id, Ordering::Relaxed);
-            eng.s.min_distance = (cfg.get_int(id) as f32).clamp(0.0, 60.0);
-        }
-        if let Some(id) = cfg.register_int(
-            "max_distance",
-            "Farthest arrow (m)",
-            "No arrows further than this when slow (extended at speed).",
-            init.max_distance.round().clamp(20.0, 200.0) as i64,
-            20,
-            200,
-            5,
-            Some(on_max_distance_change),
-            user,
-        ) {
-            self.cfgs.max_distance.store(id, Ordering::Relaxed);
-            eng.s.max_distance = (cfg.get_int(id) as f32).clamp(20.0, 200.0);
-        }
-        eng.s.max_distance = eng.s.max_distance.max(eng.s.min_distance + 5.0);
-        eng.s.keep_distance = if eng.s.keep_distance_explicit {
-            eng.s.keep_distance.min(eng.s.min_distance)
-        } else {
-            eng.s.min_distance
-        };
-
-        if let Some(id) = cfg.register_int(
-            "max_count",
-            "Max road arrows",
-            "Maximum number of route arrows drawn ahead at once.",
-            init.max_count as i64,
-            1,
-            30,
-            1,
-            Some(on_max_count_change),
-            user,
-        ) {
-            self.cfgs.max_count.store(id, Ordering::Relaxed);
-            eng.s.max_count = cfg.get_int(id).clamp(1, 30) as usize;
-        }
-        if let Some(id) = cfg.register_bool(
-            "fade",
-            "Fade in and out",
-            "Arrows and turn signs fade in and out instead of popping.",
-            init.fade,
-            Some(on_fade_change),
-            user,
-        ) {
-            self.cfgs.fade.store(id, Ordering::Relaxed);
-            eng.s.fade = cfg.get_bool(id);
-        }
-        if let Some(id) = cfg.register_int(
-            "fade_time_ms",
-            "Fade time (ms)",
-            "How long a fade-in or fade-out takes in milliseconds.",
-            i64::from(init.fade_time_ms.clamp(50, 2000)),
-            50,
-            2000,
-            50,
-            Some(on_fade_time_ms_change),
-            user,
-        ) {
-            self.cfgs.fade_time_ms.store(id, Ordering::Relaxed);
-            eng.s.fade_time_ms = cfg.get_int(id).clamp(1, 5000) as i32;
-        }
-        if let Some(id) = cfg.register_bool(
-            "glow",
-            "Road glow",
-            "Light up the road surface around the nearest chevrons.",
-            init.glow,
-            Some(on_glow_change),
-            user,
-        ) {
-            self.cfgs.glow.store(id, Ordering::Relaxed);
-            eng.s.glow = cfg.get_bool(id);
-        }
-
-        // Speed trace (Forza-style racing line colouring)
-        if let Some(id) = cfg.register_bool(
             "speed_trace",
-            "Speed trace (racing line)",
-            "Color the road trace by route geometry: green = fast, orange = lift, red = braking/corner. Keeps turn signs.",
+            "Speed trace mode",
+            "ON = Forza-style colored speed trace (green fast, orange lift, red braking). OFF = classic waypoint arrows.",
             init.speed_trace,
             Some(on_speed_trace_change),
             user,
@@ -2650,165 +2361,6 @@ impl NativeMod for GpsHudMod {
             self.cfgs.speed_trace.store(id, Ordering::Relaxed);
             eng.s.speed_trace = cfg.get_bool(id);
         }
-        if let Some(id) = cfg.register_float(
-            "trace_sample_step",
-            "Trace density (m)",
-            "Distance between trace markers. Smaller = denser, more Forza-like (uses more markers).",
-            f64::from(init.trace_sample_step.clamp(1.5, 20.0)),
-            1.5,
-            20.0,
-            0.5,
-            Some(on_trace_sample_step_change),
-            user,
-        ) {
-            self.cfgs.trace_sample_step.store(id, Ordering::Relaxed);
-            let v = cfg.get_float(id) as f32;
-            if v.is_finite() {
-                eng.s.trace_sample_step = v.clamp(1.5, 20.0);
-            }
-        }
-        if let Some(id) = cfg.register_int(
-            "trace_max_count",
-            "Trace marker count",
-            "Maximum number of speed-trace markers drawn ahead at once.",
-            init.trace_max_count.clamp(10, 120) as i64,
-            10,
-            120,
-            5,
-            Some(on_trace_max_count_change),
-            user,
-        ) {
-            self.cfgs.trace_max_count.store(id, Ordering::Relaxed);
-            eng.s.trace_max_count = cfg.get_int(id).clamp(10, 120) as usize;
-        }
-        if let Some(id) = cfg.register_float(
-            "trace_width_scale",
-            "Trace width",
-            "Width of the speed-trace chevrons (bigger = more like a ribbon).",
-            f64::from(init.trace_width_scale.clamp(0.2, 6.0)),
-            0.2,
-            6.0,
-            0.1,
-            Some(on_trace_width_scale_change),
-            user,
-        ) {
-            self.cfgs.trace_width_scale.store(id, Ordering::Relaxed);
-            let v = cfg.get_float(id) as f32;
-            if v.is_finite() {
-                eng.s.trace_width_scale = v.clamp(0.2, 6.0);
-            }
-        }
-        if let Some(id) = cfg.register_float(
-            "trace_thickness",
-            "Trace thickness",
-            "Thickness of the speed-trace chevrons (lower = flatter on the road).",
-            f64::from(init.trace_thickness.clamp(0.02, 1.0)),
-            0.02,
-            1.0,
-            0.01,
-            Some(on_trace_thickness_change),
-            user,
-        ) {
-            self.cfgs.trace_thickness.store(id, Ordering::Relaxed);
-            let v = cfg.get_float(id) as f32;
-            if v.is_finite() {
-                eng.s.trace_thickness = v.clamp(0.02, 1.0);
-            }
-        }
-
-        // Turn signs
-        if let Some(id) = cfg.register_bool(
-            "turn_signs",
-            "Floating turn signs",
-            "Show a floating chevron above upcoming turns, pointing left or right.",
-            init.turn_signs,
-            Some(on_turn_signs_change),
-            user,
-        ) {
-            self.cfgs.turn_signs.store(id, Ordering::Relaxed);
-            eng.s.turn_signs = cfg.get_bool(id);
-        }
-        if let Some(id) = cfg.register_bool(
-            "keep_signs",
-            "Keep left / right signs",
-            "Show a floating sign where game directions say keep left or right.",
-            init.keep_signs,
-            Some(on_keep_signs_change),
-            user,
-        ) {
-            self.cfgs.keep_signs.store(id, Ordering::Relaxed);
-            eng.s.keep_signs = cfg.get_bool(id);
-        }
-        if let Some(id) = cfg.register_int(
-            "keep_angle",
-            "Keep sign angle (deg)",
-            "Degrees keep left/right signs point down toward your lane (0 = horizontal).",
-            init.keep_angle.round().clamp(0.0, 80.0) as i64,
-            0,
-            80,
-            5,
-            Some(on_keep_angle_change),
-            user,
-        ) {
-            self.cfgs.keep_angle.store(id, Ordering::Relaxed);
-            eng.s.keep_angle = (cfg.get_int(id) as f32).clamp(0.0, 80.0);
-        }
-        if let Some(id) = cfg.register_float(
-            "sign_scale",
-            "Turn sign size",
-            "Size of the floating turn sign chevron.",
-            f64::from(init.sign_marker_scale.clamp(0.5, 10.0)),
-            0.5,
-            10.0,
-            0.5,
-            Some(on_sign_scale_change),
-            user,
-        ) {
-            self.cfgs.sign_scale.store(id, Ordering::Relaxed);
-            let v = cfg.get_float(id) as f32;
-            if v.is_finite() {
-                eng.s.sign_marker_scale = v.clamp(0.2, 10.0);
-            }
-        }
-        if let Some(id) = cfg.register_float(
-            "sign_height",
-            "Turn sign height (m)",
-            "How high above the road the turn sign floats.",
-            f64::from(init.sign_height.clamp(0.5, 30.0)),
-            0.5,
-            30.0,
-            0.5,
-            Some(on_sign_height_change),
-            user,
-        ) {
-            self.cfgs.sign_height.store(id, Ordering::Relaxed);
-            let v = cfg.get_float(id) as f32;
-            if v.is_finite() {
-                eng.s.sign_height = v.clamp(0.5, 30.0);
-            }
-        }
-        if let Some(id) = cfg.register_int(
-            "sign_max_distance",
-            "Turn sign distance (m)",
-            "Show turn signs for turns within this distance ahead.",
-            init.sign_max_distance.round().clamp(20.0, 400.0) as i64,
-            20,
-            400,
-            10,
-            Some(on_sign_max_distance_change),
-            user,
-        ) {
-            self.cfgs.sign_max_distance.store(id, Ordering::Relaxed);
-            eng.s.sign_max_distance = (cfg.get_int(id) as f32).clamp(20.0, 400.0);
-        }
-
-        let _ = cfg.register_button(
-            "restore_defaults",
-            "Restore defaults",
-            "Resets all GPS HUD settings back to their defaults.",
-            on_restore_defaults,
-            user,
-        );
 
         Ok(())
     }

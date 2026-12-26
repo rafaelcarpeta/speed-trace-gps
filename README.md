@@ -1,6 +1,6 @@
 # Speed Trace GPS
 
-Forza-style **speed trace** on the road for your active minimap GPS route (PengVIn native Linux mod).
+Forza-style **speed trace** on the road for your active minimap GPS route (PengVIn native Linux mod for GTA VI).
 
 Instead of plain route arrows, it draws a **dense, wide, flat ribbon on the asphalt** colored by the route ahead:
 
@@ -14,7 +14,7 @@ It also keeps the floating turn / keep-left-right signs.
 
 - Reads the game's own **minimap GPS route** (the same route the minimap uses).
 - Estimates speed/braking zones from the **route geometry ahead** (corner curvature -> target speed -> braking/acceleration profile), so it highlights corners and the destination.
-- **Road relief/slope does not affect the trace** — the trace is laid flat at road height and only route curves + destination drive the coloring.
+- **Road relief/slope does not affect the trace** — the trace is laid flat at road/asphalt height and only route curves + the destination drive the coloring.
 - This is a driving guide (a GPS-route speed trace), not the game's hidden "perfect racing line" and not real grip/physics.
 
 ## Install
@@ -28,17 +28,20 @@ cargo build --release
 
 ## Controls & config
 
-- Toggle on/off: **F7** (configurable in **Pause → Settings → PengVIn → Mods** or `GpsArrows.ini`).
-- The mod (re)reads `GpsArrows.ini` on save. Delete the file to regenerate defaults.
+- **F7** toggles on/off (configurable in `GpsArrows.ini`).
+- In-game: **Pause → Settings → PengVIn → Mods → Speed Trace GPS**
+  - **Enable** – show/hide the route guide.
+  - **Speed trace mode** – ON = colored speed trace (Forza-style). OFF = classic waypoint arrows.
 
-Default tuning is **dense + wide + on the asphalt** (`[SpeedTrace] Enabled=1, SampleStep=2.5, WidthScale=2.4, Thickness=0.05, Height=0.01`).
+Default setup is **dense, wide, and at asphalt height**.
 
 ## Notes / limits
 
 - Colors use the game's named marker colors (`COLOR_GREEN/ORANGE/RED`), so the gradient is stepped (3 colors), not a continuous RGB gradient.
-- The trace is rendered as dense 3D chevron markers (game engine markers), so very dense settings use more markers.
+- The trace is rendered as dense 3D chevron markers (game engine markers).
 - Built against the GPS route layout for the game build this mod targets (see source).
 
 ## Credits
 
-Based on **GPS HUD / GpsArrows** by [garuspl](https://github.com/garuspl/gta6-gps-hud). Speed-trace recolor/density adaptation in this repo.
+- **Original project (base):** [garuspl/gta6-gps-hud](https://github.com/garuspl/gta6-gps-hud) (GPS HUD / GpsArrows) — the minimap-route reading and 3D chevron rendering this mod is built on.
+- Speed-trace (braking/acceleration coloring), dense flat trace, and simplifications in this repository.

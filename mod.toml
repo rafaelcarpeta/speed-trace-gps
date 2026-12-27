@@ -1,5 +1,5 @@
 name = "Speed Trace GPS"
-version = "1.1.1"
+version = "1.1.2"
 author = "rafaelcarpeta (fork of GpsArrows)"
 description = "Draws a colored speed trace along the minimap GPS route (green fast, orange lift, red braking) with optional turn signs. F7 toggles."
 library = "libspeed_trace_gps.so"

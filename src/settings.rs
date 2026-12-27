@@ -10,17 +10,9 @@ use pengvin_mod::input::{
     VK_MULTIPLY, VK_NEXT, VK_NUMPAD0, VK_PRIOR, VK_SUBTRACT,
 };
 
+use crate::MAX_TRACE_MARKERS;
 use crate::math::joaat;
 
-pub const COLOR_LABELS: [&str; 7] = [
-    "Waypoint colour",
-    "Pink",
-    "Red",
-    "Blue",
-    "Orange",
-    "Green",
-    "Yellow",
-];
 pub const COLOR_NAMES: [&str; 7] = [
     "COLOR_PERSONAL",
     "COLOR_PINK",
@@ -79,12 +71,12 @@ GlowOffset=0.6          ; the light this high above the arrow
 GlowMaxLights=3
 
 [SpeedTrace]
-; Racing-line style trace on the road, coloured by the route geometry ahead (like Forza's driving line).
+; Racing-line style trace on the road, coloured by the route geometry ahead.
 ; Red = braking / sharp corner, Orange = lift / medium corner, Green = flat out / straight.
 ; Only route curves and the destination affect the trace (road relief/slope does not).
 Enabled=1               ; 1: draw a dense, coloured speed trace instead of uniform route arrows
 SampleStep=2.5          ; metres between trace samples (smaller = denser, more markers)
-MaxCount=60             ; maximum trace markers drawn ahead at once
+MaxCount=48             ; maximum trace markers drawn ahead at once (the title's marker pool is small and shared with turn signs, so this is capped at 56)
 WidthScale=2.4          ; trace chevron width (bigger = wider ribbon on the road)
 Thickness=0.05          ; trace chevron thickness (lower = flatter on the asphalt)
 Opacity=0.95            ; trace opacity (0 to 1)
@@ -231,7 +223,7 @@ impl Default for Settings {
             // Speed trace ON by default: dense, wide, flat on the asphalt.
             speed_trace: true,
             trace_sample_step: 2.5,
-            trace_max_count: 60,
+            trace_max_count: 48,
             trace_width_scale: 2.4,
             trace_thickness: 0.05,
             trace_opacity: 0.95,
@@ -367,25 +359,6 @@ impl IniMap {
 
 pub fn ini_mtime(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).ok().and_then(|m| m.modified().ok())
-}
-
-pub fn format_float_compact(val: f32, step: f32) -> String {
-    let mut dec = 0usize;
-    let mut s = step;
-    while dec < 4 && (s - s.round()).abs() > 0.001 {
-        s *= 10.0;
-        dec += 1;
-    }
-    let mut t = format!("{val:.dec$}");
-    if t.contains('.') {
-        while t.ends_with('0') {
-            t.pop();
-        }
-        if t.ends_with('.') {
-            t.pop();
-        }
-    }
-    t
 }
 
 /// Updates a single key in `GpsArrows.ini`, preserving comments, alignment, and line endings.
@@ -571,7 +544,8 @@ pub fn load_settings(path: &Path) -> (Settings, Option<SystemTime>, Vec<String>)
     // Speed trace (racing-line style colouring by route geometry)
     s.speed_trace = ini.i32("SpeedTrace", "Enabled", 1) != 0;
     s.trace_sample_step = ini.f32("SpeedTrace", "SampleStep", 2.5).clamp(1.5, 20.0);
-    s.trace_max_count = ini.i32("SpeedTrace", "MaxCount", 60).clamp(10, 120) as usize;
+    s.trace_max_count =
+        ini.i32("SpeedTrace", "MaxCount", 48).clamp(10, MAX_TRACE_MARKERS as i32) as usize;
     s.trace_width_scale = ini.f32("SpeedTrace", "WidthScale", 2.4).clamp(0.2, 6.0);
     s.trace_thickness = ini.f32("SpeedTrace", "Thickness", 0.05).clamp(0.02, 1.0);
     s.trace_opacity = ini.f32("SpeedTrace", "Opacity", 0.95).clamp(0.05, 1.0);
@@ -604,14 +578,6 @@ mod tests {
     }
 
     #[test]
-    fn float_formatting_matches_upstream() {
-        assert_eq!(format_float_compact(1.5, 0.1), "1.5");
-        assert_eq!(format_float_compact(1.0, 0.05), "1");
-        assert_eq!(format_float_compact(0.25, 0.05), "0.25");
-        assert_eq!(format_float_compact(0.8, 0.1), "0.8");
-    }
-
-    #[test]
     fn ini_write_preserves_comments_and_inserts_missing() {
         let dir = std::env::temp_dir().join(format!("gps_hud_test_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
@@ -637,6 +603,20 @@ mod tests {
         let (_, _, notes2) = load_settings(&path);
         assert!(notes2.iter().any(|n| n.contains("LED arrow props are gone")));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trace_max_count_is_capped_below_marker_pool() {
+        // An over-large MaxCount from an edited INI must clamp to the cap that
+        // leaves headroom in the title's small marker pool for turn signs.
+        let dir =
+            std::env::temp_dir().join(format!("gps_hud_test_cap_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("GpsArrows.ini");
+        fs::write(&path, DEFAULT_INI.replace("MaxCount=48", "MaxCount=120")).unwrap();
+        let (s, _, _) = load_settings(&path);
+        assert_eq!(s.trace_max_count, MAX_TRACE_MARKERS);
         let _ = fs::remove_dir_all(&dir);
     }
 }

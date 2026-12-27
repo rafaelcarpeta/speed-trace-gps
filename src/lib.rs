@@ -1,4 +1,4 @@
-//! GPS HUD (GpsArrows) — native PengVIn ABI v1 Linux mod in pure Rust.
+//! Speed Trace GPS — native PengVIn ABI v1 Linux mod in pure Rust.
 //!
 //! Places glowing 3D race chevrons on the road and floating turn signs before
 //! sharp turns and keep left/right splits along the minimap's own GPS route.
@@ -21,7 +21,7 @@ use pengvin_mod::input::VK_F7;
 use pengvin_mod::overlay::Overlay;
 use pengvin_mod::{Host, LogLevel, NativeMod, declare_mod};
 
-use crate::math::{Entity, K_DEG, M3, V3, joaat, orientation_for, signed_turn};
+use crate::math::{Entity, K_DEG, M3, V3, orientation_for, signed_turn};
 use crate::natives::{
     closest_vehicle_near, draw_light_with_range, entity_exists, entity_model, game_image_base,
     get_entity_coords, get_entity_speed, get_frame_time, get_vehicle_ped_is_using,
@@ -30,8 +30,7 @@ use crate::natives::{
     read_u32, read_u64, TrafficNatives,
 };
 use crate::settings::{
-    COLOR_LABELS, COLOR_NAMES, DEFAULT_INI, Settings, color_index_of, format_float_compact,
-    ini_mtime, ini_write, load_settings,
+    Settings, color_index_of, ini_mtime, ini_write, load_settings,
 };
 
 // ---------------------------------------------------------------------------
@@ -49,6 +48,32 @@ const TOAST_FADE_SECS: f32 = 0.6;
 
 /// Spacing of the internal speed profile grid, in metres.
 const PROFILE_DS: f32 = 1.0;
+
+/// How far behind the car the profile window starts. Gives the forward
+/// acceleration pass real history and the braking pass room before `s0`.
+const PROFILE_BEHIND: f32 = 50.0;
+
+/// Length of the profiled route window, in metres. Trace markers are only drawn
+/// a few hundred metres ahead, so profiling the whole route (which can be many
+/// kilometres and is re-read several times a second) is wasted work; the window
+/// also bounds the sample count no matter what length the route claims.
+const PROFILE_WINDOW_LEN: f32 = 600.0;
+
+/// The window start only moves in steps of this size, so advancing along the
+/// route does not rebuild the profile every frame.
+const PROFILE_WINDOW_STEP: f32 = 25.0;
+
+/// Upper bound on markers this mod keeps alive at once. The title's marker pool
+/// is small (about 67 total, shared with the game), so stay below it and leave
+/// headroom for the game's own markers and for fading-out placements.
+const MAX_LIVE_MARKERS: usize = 64;
+
+/// Maximum trace markers, enforced everywhere the trace count is clamped. With
+/// the turn-sign cap below this stays under the title's marker pool.
+const MAX_TRACE_MARKERS: usize = 56;
+
+/// Maximum floating turn signs shown at once (the nearest turns).
+const MAX_TURN_SIGNS: usize = 4;
 
 // ---------------------------------------------------------------------------
 // Data structures
@@ -247,30 +272,51 @@ impl Default for Placement {
     }
 }
 
-/// Builds the target speed profile along the route (m/s) on a 1 m grid.
+/// The longest route segment at or next to arc position `s`, in metres. GPS
+/// routes can have very coarse point spacing (10 m or more on highways), which
+/// the curvature probes below have to adapt to.
+fn local_segment_spacing(route: &Route, s: f32) -> f32 {
+    if route.cum.len() < 2 {
+        return PROFILE_DS;
+    }
+    let i = route.segment_at(s);
+    let hi = (i + 1).min(route.cum.len() - 2);
+    let mut m = 0.0f32;
+    for j in i.saturating_sub(1)..=hi {
+        m = m.max(route.cum[j + 1] - route.cum[j]);
+    }
+    if m.is_finite() && m > 0.0 { m } else { PROFILE_DS }
+}
+
+/// Builds the target speed profile along the route (m/s) on a 1 m grid, over the
+/// window `[start, end]` of route arc length (sample `i` sits at `start + i * ds`).
 ///
 /// Corner limits come from local route curvature (lateral grip), then a backward pass
 /// applies braking and a forward pass applies corner-exit acceleration. Acceleration is
 /// strongest just after the apex and tapers off near the straight-line top speed.
 fn build_speed_profile(
     route: &Route,
+    start: f32,
+    end: f32,
     straight_speed: f32,
     max_lat_g: f32,
     brake_g: f32,
     accel_g: f32,
 ) -> Vec<f32> {
     let len = route.length;
-    if route.pts.len() < 3 || len < 2.0 {
+    if route.pts.len() < 3 || !len.is_finite() || len < 2.0 {
         return Vec::new();
     }
     let ds = PROFILE_DS;
-    let n = ((len / ds).ceil() as usize).max(2) + 1;
+    let start = start.clamp(0.0, len);
+    let end = end.clamp(start, len);
+    if end - start < 2.0 {
+        return Vec::new();
+    }
+    let n = ((end - start) / ds).ceil() as usize + 1;
     let mut samples = Vec::with_capacity(n);
     for i in 0..n {
-        samples.push((i as f32 * ds).min(len));
-    }
-    if let Some(last) = samples.last_mut() {
-        *last = len;
+        samples.push((start + i as f32 * ds).min(end));
     }
 
     let vmax = straight_speed.max(5.0);
@@ -279,11 +325,21 @@ fn build_speed_profile(
     let accel_a = (accel_g.max(0.1) * 9.81).max(0.5);
 
     // Curvature at each sample: take the tightest of two probe windows so short, sharp
-    // corners are not averaged away and long bends still get their true radius.
+    // corners are not averaged away and long bends still get their true radius. The
+    // windows widen with the local route-point spacing: with fixed +-2 m / +-4.5 m
+    // probes a gentle bend sampled every >=10 m reads as flat between vertices and
+    // sharp only at them, flickering the colour red/green along the bend.
     let mut limit = vec![vmax; n];
+    let mut spacings = vec![PROFILE_DS; n];
     for (i, &si) in samples.iter().enumerate() {
+        let spacing = local_segment_spacing(route, si);
+        spacings[i] = spacing;
+        let looks = [
+            (spacing * 1.5).clamp(4.5, 40.0),
+            (spacing * 3.0).clamp(12.0, 80.0),
+        ];
         let mut radius = f32::INFINITY;
-        for look in [2.0f32, 4.5f32] {
+        for look in looks {
             let a = (si - look).max(0.0);
             let b = (si + look).min(len);
             let span = b - a;
@@ -305,18 +361,26 @@ fn build_speed_profile(
         }
     }
 
-    // Light smoothing so the ribbon colour does not flicker between adjacent samples.
-    for _ in 0..2 {
+    // Smooth the limits over about one route-point spacing on each side (at least
+    // +-2 m), so remaining vertex-to-vertex steps in the curvature estimate do
+    // not flicker the ribbon colour between adjacent samples.
+    {
         let mut smoothed = limit.clone();
-        for i in 1..limit.len().saturating_sub(1) {
-            smoothed[i] = (limit[i - 1] + limit[i] * 2.0 + limit[i + 1]) * 0.25;
+        for i in 0..n {
+            let w = ((spacings[i].clamp(2.0, 24.0) / ds).round() as usize).max(1);
+            let lo = i.saturating_sub(w);
+            let hi = (i + w).min(n - 1);
+            let window = &limit[lo..=hi];
+            smoothed[i] = window.iter().sum::<f32>() / window.len() as f32;
         }
         limit = smoothed;
     }
 
     let mut v = limit;
     let last = v.len() - 1;
-    v[last] = v[last].min(vmax * 0.55); // slow down approaching the route end / destination
+    if end >= len - 0.01 {
+        v[last] = v[last].min(vmax * 0.55); // slow down approaching the route end / destination
+    }
 
     // Backward pass: brake early enough for every corner and the destination.
     for i in (0..last).rev() {
@@ -346,6 +410,7 @@ fn build_speed_profile(
 fn classify_speed(
     profile: &[f32],
     profile_ds: f32,
+    profile_start: f32,
     route_length: f32,
     s: f32,
     straight_speed: f32,
@@ -353,10 +418,11 @@ fn classify_speed(
     accel_g: f32,
 ) -> SpeedClass {
     let n = profile.len();
-    if n < 3 || profile_ds <= 0.01 {
+    if n < 3 || profile_ds <= 0.01 || !profile_start.is_finite() {
         return SpeedClass::Fast;
     }
-    let idx = (s.clamp(0.0, route_length) / profile_ds).round() as isize;
+    let idx = ((s - profile_start).clamp(0.0, route_length - profile_start) / profile_ds).round()
+        as isize;
     let i = idx.clamp(0, (n - 1) as isize) as usize;
     // Central difference over about +/- 2 m.
     let span = ((2.0 / profile_ds).round() as usize).max(1);
@@ -425,7 +491,7 @@ fn marker_fade_step(fade: f32) -> i32 {
 }
 
 // ---------------------------------------------------------------------------
-// Core GPS HUD runtime engine (script-thread state)
+// Core Speed Trace GPS runtime engine (script-thread state)
 // ---------------------------------------------------------------------------
 
 struct GpsEngine {
@@ -467,8 +533,9 @@ struct GpsEngine {
     last_vehicle_model: u64,
     last_vehicle_road: bool,
 
-    // Speed-trace profile cache (geometry-based).
+    // Speed-trace profile cache (geometry-based, windowed around the car).
     speed_profile: Vec<f32>,
+    speed_profile_start: f32,
     speed_profile_route: i32,
     speed_profile_sig: u64,
     speed_profile_ds: f32,
@@ -529,6 +596,7 @@ impl GpsEngine {
             last_vehicle_road: true,
 
             speed_profile: Vec::new(),
+            speed_profile_start: 0.0,
             speed_profile_route: -1,
             speed_profile_sig: 0,
             speed_profile_ds: 0.0,
@@ -551,7 +619,7 @@ impl GpsEngine {
     }
 
     fn log(&self, msg: &str) {
-        self.host.log(LogLevel::Info, &format!("GpsArrows: {msg}"));
+        self.host.log(LogLevel::Info, &format!("Speed Trace GPS: {msg}"));
     }
 
     fn ini_path(&self) -> PathBuf {
@@ -721,6 +789,12 @@ impl GpsEngine {
         thick: f32,
         opacity: f32,
     ) -> i32 {
+        // Never grow past the live-marker budget (the title's marker pool is
+        // small and shared). Recreating an existing marker (handle != 0) is
+        // always allowed: it removes the old one first.
+        if handle == 0 && self.live_markers.len() >= MAX_LIVE_MARKERS {
+            return 0;
+        }
         if handle != 0 {
             marker_remove(self.host, handle);
             self.live_markers.retain(|&h| h != handle);
@@ -1192,28 +1266,50 @@ impl GpsEngine {
     }
 
     fn ensure_speed_profile(&mut self) {
-        if !self.speed_trace_active() || self.route.pts.len() < 3 || self.route.length < 2.0 {
+        if !self.speed_trace_active()
+            || self.route.pts.len() < 3
+            || !self.route.length.is_finite()
+            || self.route.length < 2.0
+        {
             self.speed_profile.clear();
+            self.speed_profile_start = 0.0;
             self.speed_profile_route = -1;
             self.speed_profile_sig = 0;
             return;
         }
+        // Profile only a local window around the car: a little behind `s0` for
+        // the acceleration pass history, `PROFILE_WINDOW_LEN` ahead. The start
+        // is quantised so the window (and the cache) only moves every
+        // `PROFILE_WINDOW_STEP` metres of travel.
+        let s0 = if self.s0.is_finite() {
+            self.s0.max(0.0)
+        } else {
+            0.0
+        };
+        let window_start =
+            (((s0 - PROFILE_BEHIND) / PROFILE_WINDOW_STEP).floor() * PROFILE_WINDOW_STEP)
+                .clamp(0.0, self.route.length);
         let sig = self.speed_profile_sig();
         if self.speed_profile_route == self.route.id
             && self.speed_profile_sig == sig
+            && (self.speed_profile_start - window_start).abs() < 0.01
             && (self.speed_profile_ds - PROFILE_DS).abs() < 0.01
             && !self.speed_profile.is_empty()
         {
             return;
         }
 
+        let window_end = (window_start + PROFILE_WINDOW_LEN).min(self.route.length);
         let v = build_speed_profile(
             &self.route,
+            window_start,
+            window_end,
             self.s.trace_straight_speed,
             self.s.trace_max_lat_g,
             self.s.trace_brake_g,
             self.s.trace_accel_g,
         );
+        self.speed_profile_start = window_start;
         self.speed_profile = v;
         self.speed_profile_route = self.route.id;
         self.speed_profile_sig = sig;
@@ -1344,7 +1440,9 @@ impl GpsEngine {
         }
         let ds = self.speed_profile_ds.max(0.2);
         let brake_a = (self.s.trace_brake_g.max(0.2) * 9.81).max(0.5);
-        let obs_idx = ((obs.s.clamp(0.0, self.route.length)) / ds).round() as usize;
+        let obs_idx =
+            (((obs.s - self.speed_profile_start).clamp(0.0, self.route.length)) / ds).round()
+                as usize;
         let obs_idx = obs_idx.min(n - 1);
         let v_obs = obs.speed.max(0.0);
 
@@ -1378,6 +1476,7 @@ impl GpsEngine {
         classify_speed(
             profile,
             self.speed_profile_ds,
+            self.speed_profile_start,
             self.route.length,
             s,
             self.s.trace_straight_speed,
@@ -1467,6 +1566,10 @@ impl GpsEngine {
                     }
                 }
             }
+            // Cap the floating signs at the nearest few turns: every sign is a
+            // live marker from the same small title pool as the trace markers.
+            turns.sort_by(|a, b| a.s.total_cmp(&b.s));
+            turns.truncate(MAX_TURN_SIGNS);
         }
 
         let mut owner: Vec<Option<usize>> = vec![None; turns.len()];
@@ -1971,7 +2074,7 @@ impl GpsEngine {
         let trace_mode = self.speed_trace_active();
         let (step, max_count) = if trace_mode {
             let step = self.s.trace_sample_step.clamp(1.5, 20.0);
-            let count = self.s.trace_max_count.clamp(10, 120);
+            let count = self.s.trace_max_count.clamp(10, MAX_TRACE_MARKERS);
             (step, count)
         } else {
             let nominal = self.s.max_count
@@ -2365,44 +2468,20 @@ impl GpsEngine {
 // PengVIn NativeMod config handles & wrapper
 // ---------------------------------------------------------------------------
 
+/// Handles of the only three controls registered in the Mod Menu (Enable,
+/// Speed trace mode, Turn signs). Everything else is tuned through
+/// `GpsArrows.ini`, which the engine hot-reloads.
 #[derive(Default)]
 struct ConfigIds {
     enabled: AtomicU32,
-    road_only: AtomicU32,
-    debug: AtomicU32,
-    marker_scale: AtomicU32,
-    marker_opacity: AtomicU32,
-    marker_thickness: AtomicU32,
-    marker_tilt: AtomicU32,
-    waypoint_color: AtomicU32,
-    mission_color: AtomicU32,
-    spacing: AtomicU32,
-    spacing_seconds: AtomicU32,
-    min_distance: AtomicU32,
-    max_distance: AtomicU32,
-    max_count: AtomicU32,
-    fade: AtomicU32,
-    fade_time_ms: AtomicU32,
-    glow: AtomicU32,
-    turn_signs: AtomicU32,
-    keep_signs: AtomicU32,
-    keep_angle: AtomicU32,
-    sign_scale: AtomicU32,
-    sign_height: AtomicU32,
-    sign_max_distance: AtomicU32,
-
     speed_trace: AtomicU32,
-    trace_sample_step: AtomicU32,
-    trace_max_count: AtomicU32,
-    trace_width_scale: AtomicU32,
-    trace_thickness: AtomicU32,
+    turn_signs: AtomicU32,
 }
 
 struct GpsHudMod {
     host: Host,
     toggle_pending: AtomicBool,
     debug_toggle_pending: AtomicBool,
-    restore_defaults_pending: AtomicBool,
     syncing_config: AtomicBool,
     cfgs: ConfigIds,
     engine: Mutex<GpsEngine>,
@@ -2421,104 +2500,9 @@ impl GpsHudMod {
                 let _ = cfg.set_bool(id, v);
             }
         };
-        let set_i = |slot: &AtomicU32, v: i64| {
-            let id = slot.load(Ordering::Relaxed);
-            if id != 0 {
-                let _ = cfg.set_int(id, v);
-            }
-        };
-        let set_f = |slot: &AtomicU32, v: f64| {
-            let id = slot.load(Ordering::Relaxed);
-            if id != 0 {
-                let _ = cfg.set_float(id, v);
-            }
-        };
-        let set_c = |slot: &AtomicU32, name: &str| {
-            let id = slot.load(Ordering::Relaxed);
-            if id != 0
-                && let Some(idx) = color_index_of(name)
-            {
-                let _ = cfg.set_choice(id, idx as u32);
-            }
-        };
-
         set_b(&self.cfgs.enabled, s.enabled);
-        set_b(&self.cfgs.road_only, s.road_only);
-        set_b(&self.cfgs.debug, s.debug);
-        set_f(
-            &self.cfgs.marker_scale,
-            f64::from(s.arrow_marker_scale.clamp(0.5, 5.0)),
-        );
-        set_f(
-            &self.cfgs.marker_opacity,
-            f64::from(s.arrow_marker_opacity.clamp(0.1, 1.0)),
-        );
-        set_f(
-            &self.cfgs.marker_thickness,
-            f64::from(s.arrow_marker_thickness.clamp(0.05, 1.0)),
-        );
-        set_i(
-            &self.cfgs.marker_tilt,
-            s.arrow_marker_tilt.round().clamp(0.0, 80.0) as i64,
-        );
-        set_c(&self.cfgs.waypoint_color, &s.waypoint_color);
-        set_c(&self.cfgs.mission_color, &s.mission_color);
-        set_f(&self.cfgs.spacing, f64::from(s.spacing.clamp(4.0, 60.0)));
-        set_f(
-            &self.cfgs.spacing_seconds,
-            f64::from(s.spacing_seconds.clamp(0.0, 3.0)),
-        );
-        set_i(
-            &self.cfgs.min_distance,
-            s.min_distance.round().clamp(0.0, 60.0) as i64,
-        );
-        set_i(
-            &self.cfgs.max_distance,
-            s.max_distance.round().clamp(20.0, 200.0) as i64,
-        );
-        set_i(&self.cfgs.max_count, s.max_count.clamp(1, 30) as i64);
-        set_b(&self.cfgs.fade, s.fade);
-        set_i(
-            &self.cfgs.fade_time_ms,
-            i64::from(s.fade_time_ms.clamp(50, 2000)),
-        );
-        set_b(&self.cfgs.glow, s.glow);
-        set_b(&self.cfgs.turn_signs, s.turn_signs);
-        set_b(&self.cfgs.keep_signs, s.keep_signs);
-        set_i(
-            &self.cfgs.keep_angle,
-            s.keep_angle.round().clamp(0.0, 80.0) as i64,
-        );
-        set_f(
-            &self.cfgs.sign_scale,
-            f64::from(s.sign_marker_scale.clamp(0.5, 10.0)),
-        );
-        set_f(
-            &self.cfgs.sign_height,
-            f64::from(s.sign_height.clamp(0.5, 30.0)),
-        );
-        set_i(
-            &self.cfgs.sign_max_distance,
-            s.sign_max_distance.round().clamp(20.0, 400.0) as i64,
-        );
-
         set_b(&self.cfgs.speed_trace, s.speed_trace);
-        set_f(
-            &self.cfgs.trace_sample_step,
-            f64::from(s.trace_sample_step.clamp(1.5, 20.0)),
-        );
-        set_i(
-            &self.cfgs.trace_max_count,
-            s.trace_max_count.clamp(10, 120) as i64,
-        );
-        set_f(
-            &self.cfgs.trace_width_scale,
-            f64::from(s.trace_width_scale.clamp(0.2, 6.0)),
-        );
-        set_f(
-            &self.cfgs.trace_thickness,
-            f64::from(s.trace_thickness.clamp(0.02, 1.0)),
-        );
+        set_b(&self.cfgs.turn_signs, s.turn_signs);
 
         self.syncing_config.store(false, Ordering::Release);
     }
@@ -2537,7 +2521,8 @@ impl NativeMod for GpsHudMod {
         host.log(
             LogLevel::Info,
             &format!(
-                "GpsArrows: v1.6.0 loaded on PengVIn native Rust ABI v1 (data dir: {}, build {})",
+                "Speed Trace GPS: v{} loaded on PengVIn native Rust ABI v1 (data dir: {}, build {})",
+                env!("CARGO_PKG_VERSION"),
                 dir.display(),
                 host.title_timestamp()
             ),
@@ -2547,7 +2532,6 @@ impl NativeMod for GpsHudMod {
             host,
             toggle_pending: AtomicBool::new(false),
             debug_toggle_pending: AtomicBool::new(false),
-            restore_defaults_pending: AtomicBool::new(false),
             syncing_config: AtomicBool::new(false),
             cfgs: ConfigIds::default(),
             engine: Mutex::new(engine),
@@ -2569,13 +2553,23 @@ impl NativeMod for GpsHudMod {
         };
         let _ = host
             .actions()
-            .action("toggle_gps", "Toggle GPS HUD")
-            .description("Shows or hides 3D GPS route chevrons and turn signs.")
+            .action("toggle_gps", "Toggle Speed Trace GPS")
+            .description("Shows or hides the Speed Trace GPS route trace and turn signs.")
             .default_key(default_toggle)
             .consume(false)
             .on_trigger(on_toggle_gps, user);
 
-
+        // Optional debug overlay toggle, bound by DebugKey in GpsArrows.ini
+        // (NONE by default, in which case no action is registered).
+        if init.debug_key != 0 {
+            let _ = host
+                .actions()
+                .action("toggle_debug", "Toggle Speed Trace GPS debug bar")
+                .description("Shows or hides the Speed Trace GPS debug overlay and log summary.")
+                .default_key(KeyChord::key(init.debug_key))
+                .consume(false)
+                .on_trigger(on_toggle_debug, user);
+        }
 
         let cfg = host.config();
         let mut eng = self.engine.lock().unwrap_or_else(|e| e.into_inner());
@@ -2595,7 +2589,7 @@ impl NativeMod for GpsHudMod {
         if let Some(id) = cfg.register_bool(
             "speed_trace",
             "Speed trace mode",
-            "ON = Forza-style colored speed trace (green fast, orange lift, red braking). OFF = classic waypoint arrows.",
+            "ON = racing-line style colored speed trace (green fast, orange lift, red braking). OFF = classic waypoint arrows.",
             init.speed_trace,
             Some(on_speed_trace_change),
             user,
@@ -2621,7 +2615,6 @@ impl NativeMod for GpsHudMod {
     fn tick(&self, _frame: u32, _dt: f64, _player_ready: bool) {
         let mut sync_snapshot: Option<Settings> = None;
         let mut sync_enabled: Option<bool> = None;
-        let mut sync_debug: Option<bool> = None;
 
         {
             let Ok(mut eng) = self.engine.lock() else {
@@ -2638,19 +2631,6 @@ impl NativeMod for GpsHudMod {
                 }
             }
 
-            if self.restore_defaults_pending.swap(false, Ordering::AcqRel) {
-                let path = eng.ini_path();
-                let _ = fs::write(&path, DEFAULT_INI);
-                eng.hide_all();
-                eng.route = Route::default();
-                eng.custom_waypoint_color = None;
-                eng.custom_mission_color = None;
-                eng.load_settings_now();
-                eng.log("settings restored to defaults");
-                sync_snapshot = Some(eng.s.clone());
-                self.host.toast("GPS HUD: defaults restored", 2000);
-            }
-
             let me = player_ped_id(self.host);
             if !eng.started && me.valid() {
                 eng.remove_left_markers();
@@ -2662,9 +2642,9 @@ impl NativeMod for GpsHudMod {
                 let on = eng.s.enabled;
                 sync_enabled = Some(on);
                 let msg = if on {
-                    "GPS HUD: ON"
+                    "Speed Trace GPS: ON"
                 } else {
-                    "GPS HUD: OFF"
+                    "Speed Trace GPS: OFF"
                 };
                 self.host.toast(msg, 2000);
                 if let Ok(mut ov) = self.overlay.lock() {
@@ -2677,7 +2657,6 @@ impl NativeMod for GpsHudMod {
 
             if self.debug_toggle_pending.swap(false, Ordering::AcqRel) {
                 eng.s.debug = !eng.s.debug;
-                sync_debug = Some(eng.s.debug);
             }
 
             if eng.started {
@@ -2717,14 +2696,6 @@ impl NativeMod for GpsHudMod {
                 if id != 0 {
                     self.syncing_config.store(true, Ordering::Release);
                     let _ = self.host.config().set_bool(id, on);
-                    self.syncing_config.store(false, Ordering::Release);
-                }
-            }
-            if let Some(dbg) = sync_debug {
-                let id = self.cfgs.debug.load(Ordering::Relaxed);
-                if id != 0 {
-                    self.syncing_config.store(true, Ordering::Release);
-                    let _ = self.host.config().set_bool(id, dbg);
                     self.syncing_config.store(false, Ordering::Release);
                 }
             }
@@ -2791,7 +2762,7 @@ impl NativeMod for GpsHudMod {
         if let Some(ref debug_line) = ov.debug_line {
             let bar_h = 30.0 * s;
             let bar_y = surface.height - bar_h - 18.0 * s;
-            let text = format!("GpsArrows  {debug_line}");
+            let text = format!("Speed Trace GPS  {debug_line}");
             let scale = 0.78 * s;
             let (_, th) = surface.measure(&text, scale);
             surface.rect(0.0, bar_y, surface.width, bar_h, [0.0, 0.0, 0.0, 0.65], 0.0);
@@ -2853,185 +2824,10 @@ unsafe extern "C" fn on_toggle_debug(user: usize, _id: ActionId) {
     });
 }
 
-unsafe extern "C" fn on_restore_defaults(user: usize, _id: ConfigId) {
-    with_mod(user, |m| {
-        m.restore_defaults_pending.store(true, Ordering::Release)
-    });
-}
-
 unsafe extern "C" fn on_enabled_change(user: usize, _id: ConfigId, value: bool) {
     with_engine_cfg(user, |eng| {
         eng.s.enabled = value;
         eng.write_ini_key("General", "Enabled", if value { "1" } else { "0" });
-    });
-}
-
-unsafe extern "C" fn on_road_only_change(user: usize, _id: ConfigId, value: bool) {
-    with_engine_cfg(user, |eng| {
-        eng.s.road_only = value;
-        eng.needs_refresh = true;
-        eng.write_ini_key("General", "RoadVehiclesOnly", if value { "1" } else { "0" });
-    });
-}
-
-unsafe extern "C" fn on_debug_change(user: usize, _id: ConfigId, value: bool) {
-    with_engine_cfg(user, |eng| {
-        eng.s.debug = value;
-        eng.write_ini_key("General", "Debug", if value { "1" } else { "0" });
-    });
-}
-
-unsafe extern "C" fn on_marker_scale_change(user: usize, _id: ConfigId, value: f64) {
-    if !value.is_finite() {
-        return;
-    }
-    with_engine_cfg(user, |eng| {
-        let v = (value as f32).clamp(0.2, 10.0);
-        eng.s.arrow_marker_scale = v;
-        eng.needs_refresh = true;
-        eng.write_ini_key("Arrows", "MarkerScale", &format_float_compact(v, 0.1));
-    });
-}
-
-unsafe extern "C" fn on_marker_opacity_change(user: usize, _id: ConfigId, value: f64) {
-    if !value.is_finite() {
-        return;
-    }
-    with_engine_cfg(user, |eng| {
-        let v = (value as f32).clamp(0.0, 1.0);
-        eng.s.arrow_marker_opacity = v;
-        eng.needs_refresh = true;
-        eng.write_ini_key("Arrows", "MarkerOpacity", &format_float_compact(v, 0.05));
-    });
-}
-
-unsafe extern "C" fn on_marker_thickness_change(user: usize, _id: ConfigId, value: f64) {
-    if !value.is_finite() {
-        return;
-    }
-    with_engine_cfg(user, |eng| {
-        let v = (value as f32).clamp(0.05, 1.0);
-        eng.s.arrow_marker_thickness = v;
-        eng.needs_refresh = true;
-        eng.write_ini_key("Arrows", "MarkerThickness", &format_float_compact(v, 0.05));
-    });
-}
-
-unsafe extern "C" fn on_marker_tilt_change(user: usize, _id: ConfigId, value: i64) {
-    with_engine_cfg(user, |eng| {
-        let v = value.clamp(0, 80);
-        eng.s.arrow_marker_tilt = v as f32;
-        eng.needs_refresh = true;
-        eng.write_ini_key("Arrows", "MarkerTilt", &v.to_string());
-    });
-}
-
-unsafe extern "C" fn on_waypoint_color_change(user: usize, _id: ConfigId, index: u32) {
-    with_engine_cfg(user, |eng| {
-        let chosen = COLOR_NAMES
-            .get(index as usize)
-            .copied()
-            .map(str::to_owned)
-            .or_else(|| eng.custom_waypoint_color.clone())
-            .unwrap_or_else(|| "COLOR_PERSONAL".to_owned());
-        eng.s.waypoint_color_hash = joaat(&chosen);
-        eng.s.waypoint_color = chosen.clone();
-        eng.write_ini_key("Arrows", "WaypointColor", &chosen);
-    });
-}
-
-unsafe extern "C" fn on_mission_color_change(user: usize, _id: ConfigId, index: u32) {
-    with_engine_cfg(user, |eng| {
-        let chosen = COLOR_NAMES
-            .get(index as usize)
-            .copied()
-            .map(str::to_owned)
-            .or_else(|| eng.custom_mission_color.clone())
-            .unwrap_or_else(|| "COLOR_PINK".to_owned());
-        eng.s.mission_color_hash = joaat(&chosen);
-        eng.s.mission_color = chosen.clone();
-        eng.write_ini_key("Arrows", "MissionColor", &chosen);
-    });
-}
-
-unsafe extern "C" fn on_spacing_change(user: usize, _id: ConfigId, value: f64) {
-    if !value.is_finite() {
-        return;
-    }
-    with_engine_cfg(user, |eng| {
-        let v = (value as f32).clamp(2.0, 60.0);
-        eng.s.spacing = v;
-        eng.needs_refresh = true;
-        eng.write_ini_key("Arrows", "Spacing", &format_float_compact(v, 1.0));
-    });
-}
-
-unsafe extern "C" fn on_spacing_seconds_change(user: usize, _id: ConfigId, value: f64) {
-    if !value.is_finite() {
-        return;
-    }
-    with_engine_cfg(user, |eng| {
-        let v = (value as f32).clamp(0.0, 5.0);
-        eng.s.spacing_seconds = v;
-        eng.needs_refresh = true;
-        eng.write_ini_key("Arrows", "SpacingSeconds", &format_float_compact(v, 0.1));
-    });
-}
-
-unsafe extern "C" fn on_min_distance_change(user: usize, _id: ConfigId, value: i64) {
-    with_engine_cfg(user, |eng| {
-        let v = value.clamp(0, 60);
-        eng.s.min_distance = v as f32;
-        eng.s.max_distance = eng.s.max_distance.max(eng.s.min_distance + 5.0);
-        eng.s.keep_distance = if eng.s.keep_distance_explicit {
-            eng.s.keep_distance.min(eng.s.min_distance)
-        } else {
-            eng.s.min_distance
-        };
-        eng.needs_refresh = true;
-        eng.write_ini_key("Arrows", "MinDistance", &v.to_string());
-    });
-}
-
-unsafe extern "C" fn on_max_distance_change(user: usize, _id: ConfigId, value: i64) {
-    with_engine_cfg(user, |eng| {
-        let v = value.clamp(20, 200);
-        eng.s.max_distance = (v as f32).max(eng.s.min_distance + 5.0);
-        eng.needs_refresh = true;
-        eng.write_ini_key("Arrows", "MaxDistance", &v.to_string());
-    });
-}
-
-unsafe extern "C" fn on_max_count_change(user: usize, _id: ConfigId, value: i64) {
-    with_engine_cfg(user, |eng| {
-        let v = value.clamp(1, 30);
-        eng.s.max_count = v as usize;
-        eng.needs_refresh = true;
-        eng.write_ini_key("Arrows", "MaxCount", &v.to_string());
-    });
-}
-
-unsafe extern "C" fn on_fade_change(user: usize, _id: ConfigId, value: bool) {
-    with_engine_cfg(user, |eng| {
-        eng.s.fade = value;
-        eng.needs_refresh = true;
-        eng.write_ini_key("Arrows", "Fade", if value { "1" } else { "0" });
-    });
-}
-
-unsafe extern "C" fn on_fade_time_ms_change(user: usize, _id: ConfigId, value: i64) {
-    with_engine_cfg(user, |eng| {
-        let v = value.clamp(50, 2000);
-        eng.s.fade_time_ms = v as i32;
-        eng.needs_refresh = true;
-        eng.write_ini_key("Arrows", "FadeTimeMs", &v.to_string());
-    });
-}
-
-unsafe extern "C" fn on_glow_change(user: usize, _id: ConfigId, value: bool) {
-    with_engine_cfg(user, |eng| {
-        eng.s.glow = value;
-        eng.write_ini_key("Arrows", "Glow", if value { "1" } else { "0" });
     });
 }
 
@@ -3043,106 +2839,11 @@ unsafe extern "C" fn on_speed_trace_change(user: usize, _id: ConfigId, value: bo
     });
 }
 
-unsafe extern "C" fn on_trace_sample_step_change(user: usize, _id: ConfigId, value: f64) {
-    if !value.is_finite() {
-        return;
-    }
-    with_engine_cfg(user, |eng| {
-        let v = (value as f32).clamp(1.5, 20.0);
-        eng.s.trace_sample_step = v;
-        eng.needs_refresh = true;
-        eng.write_ini_key("SpeedTrace", "SampleStep", &format_float_compact(v, 0.5));
-    });
-}
-
-unsafe extern "C" fn on_trace_max_count_change(user: usize, _id: ConfigId, value: i64) {
-    with_engine_cfg(user, |eng| {
-        let v = value.clamp(10, 120);
-        eng.s.trace_max_count = v as usize;
-        eng.needs_refresh = true;
-        eng.write_ini_key("SpeedTrace", "MaxCount", &v.to_string());
-    });
-}
-
-unsafe extern "C" fn on_trace_width_scale_change(user: usize, _id: ConfigId, value: f64) {
-    if !value.is_finite() {
-        return;
-    }
-    with_engine_cfg(user, |eng| {
-        let v = (value as f32).clamp(0.2, 6.0);
-        eng.s.trace_width_scale = v;
-        eng.needs_refresh = true;
-        eng.write_ini_key("SpeedTrace", "WidthScale", &format_float_compact(v, 0.1));
-    });
-}
-
-unsafe extern "C" fn on_trace_thickness_change(user: usize, _id: ConfigId, value: f64) {
-    if !value.is_finite() {
-        return;
-    }
-    with_engine_cfg(user, |eng| {
-        let v = (value as f32).clamp(0.02, 1.0);
-        eng.s.trace_thickness = v;
-        eng.needs_refresh = true;
-        eng.write_ini_key("SpeedTrace", "Thickness", &format_float_compact(v, 0.01));
-    });
-}
-
 unsafe extern "C" fn on_turn_signs_change(user: usize, _id: ConfigId, value: bool) {
     with_engine_cfg(user, |eng| {
         eng.s.turn_signs = value;
         eng.needs_refresh = true;
         eng.write_ini_key("TurnSigns", "Enabled", if value { "1" } else { "0" });
-    });
-}
-
-unsafe extern "C" fn on_keep_signs_change(user: usize, _id: ConfigId, value: bool) {
-    with_engine_cfg(user, |eng| {
-        eng.s.keep_signs = value;
-        eng.needs_refresh = true;
-        eng.write_ini_key("TurnSigns", "Keep", if value { "1" } else { "0" });
-    });
-}
-
-unsafe extern "C" fn on_keep_angle_change(user: usize, _id: ConfigId, value: i64) {
-    with_engine_cfg(user, |eng| {
-        let v = value.clamp(0, 80);
-        eng.s.keep_angle = v as f32;
-        eng.needs_refresh = true;
-        eng.write_ini_key("TurnSigns", "KeepAngle", &v.to_string());
-    });
-}
-
-unsafe extern "C" fn on_sign_scale_change(user: usize, _id: ConfigId, value: f64) {
-    if !value.is_finite() {
-        return;
-    }
-    with_engine_cfg(user, |eng| {
-        let v = (value as f32).clamp(0.2, 10.0);
-        eng.s.sign_marker_scale = v;
-        eng.needs_refresh = true;
-        eng.write_ini_key("TurnSigns", "MarkerScale", &format_float_compact(v, 0.5));
-    });
-}
-
-unsafe extern "C" fn on_sign_height_change(user: usize, _id: ConfigId, value: f64) {
-    if !value.is_finite() {
-        return;
-    }
-    with_engine_cfg(user, |eng| {
-        let v = (value as f32).clamp(0.5, 30.0);
-        eng.s.sign_height = v;
-        eng.needs_refresh = true;
-        eng.write_ini_key("TurnSigns", "Height", &format_float_compact(v, 0.5));
-    });
-}
-
-unsafe extern "C" fn on_sign_max_distance_change(user: usize, _id: ConfigId, value: i64) {
-    with_engine_cfg(user, |eng| {
-        let v = value.clamp(20, 400);
-        eng.s.sign_max_distance = v as f32;
-        eng.needs_refresh = true;
-        eng.write_ini_key("TurnSigns", "MaxDistance", &v.to_string());
     });
 }
 
@@ -3210,10 +2911,20 @@ mod tests {
         let (route, apex, exit) = corner_route();
         let straight = 140.0 / 3.6;
         let (brake_g, accel_g) = (0.75, 0.35);
-        let profile = build_speed_profile(&route, straight, 0.85, brake_g, accel_g);
+        let profile =
+            build_speed_profile(&route, 0.0, route.length, straight, 0.85, brake_g, accel_g);
         assert!(profile.len() > 100);
         let class = |s: f32| {
-            classify_speed(&profile, PROFILE_DS, route.length, s, straight, brake_g, accel_g)
+            classify_speed(
+                &profile,
+                PROFILE_DS,
+                0.0,
+                route.length,
+                s,
+                straight,
+                brake_g,
+                accel_g,
+            )
         };
 
         // Long straight: fast / green.
@@ -3240,6 +2951,95 @@ mod tests {
         assert!(profile[post_i] > profile[exit_i], "speed climbs on corner exit");
     }
 
+    /// Same 90-degree corner as `corner_route_with_radius`, but the route points are
+    /// `step` metres apart everywhere, like a highway GPS route with coarse spacing.
+    /// Returns the route and the arc-length position of the arc midpoint.
+    fn corner_route_coarse(r: f32, step: f32) -> (Route, f32) {
+        let mut pts = vec![V3::new(0.0, 0.0, 0.0)];
+        let mut x = 0.0f32;
+        while x < 150.0 {
+            x = (x + step).min(150.0);
+            pts.push(V3::new(x, 0.0, 0.0));
+            if x >= 150.0 {
+                break;
+            }
+        }
+        let arc = std::f32::consts::FRAC_PI_2 * r;
+        let steps = ((arc / step).ceil() as usize).max(4);
+        let arc_mid_idx = pts.len() + steps / 2;
+        for k in 1..=steps {
+            let a = -std::f32::consts::FRAC_PI_2
+                + std::f32::consts::FRAC_PI_2 * (k as f32 / steps as f32);
+            pts.push(V3::new(150.0 + r * a.cos(), r + r * a.sin(), 0.0));
+        }
+        let mut y = r;
+        while y < r + 150.0 {
+            y = (y + step).min(r + 150.0);
+            pts.push(V3::new(150.0 + r, y, 0.0));
+            if y >= r + 150.0 {
+                break;
+            }
+        }
+        let mut cum = vec![0.0f32; pts.len()];
+        for i in 1..pts.len() {
+            cum[i] = cum[i - 1] + pts[i - 1].dist2d(pts[i]);
+        }
+        let length = *cum.last().unwrap();
+        let apex = cum[arc_mid_idx];
+        let dest = *pts.last().unwrap();
+        (
+            Route {
+                pts,
+                cum,
+                length,
+                ends_at_dest: true,
+                from_gps: true,
+                to_waypoint: true,
+                dest,
+                id: 1,
+            },
+            apex,
+        )
+    }
+
+    #[test]
+    fn speed_profile_coarse_points_do_not_flicker_on_gentle_bend() {
+        // Radius 80 m at 0.85 g is ~25.8 m/s, about 0.66 of the 140 km/h straight
+        // speed: solidly "lift / medium corner" (orange) through the bend. With
+        // 12 m point spacing the old +-2 m / +-4.5 m curvature probes alternated
+        // red (at vertices) and green (between them); every sample through the
+        // middle of the bend must stay orange.
+        let (route, apex) = corner_route_coarse(80.0, 12.0);
+        let straight = 140.0 / 3.6;
+        let (brake_g, accel_g) = (0.75, 0.35);
+        let profile =
+            build_speed_profile(&route, 0.0, route.length, straight, 0.85, brake_g, accel_g);
+        assert!(profile.len() > 100);
+        let class = |s: f32| {
+            classify_speed(
+                &profile,
+                PROFILE_DS,
+                0.0,
+                route.length,
+                s,
+                straight,
+                brake_g,
+                accel_g,
+            )
+        };
+        // Middle of the bend only: near the exit the profile legitimately
+        // turns green again as it starts accelerating out of the corner.
+        let mut s = apex - 20.0;
+        while s <= apex + 20.0 {
+            assert_eq!(
+                class(s),
+                SpeedClass::Coast,
+                "coarse-spaced bend flickered at s={s:.0} m"
+            );
+            s += 5.0;
+        }
+    }
+
     #[test]
     fn speed_profile_marks_medium_corner_orange() {
         // Radius ~100 m at 0.85 g gives ~29 m/s, about 0.74 of the 140 km/h straight speed:
@@ -3247,10 +3047,56 @@ mod tests {
         let (route, apex, _) = corner_route_with_radius(100.0);
         let straight = 140.0 / 3.6;
         let (brake_g, accel_g) = (0.75, 0.35);
-        let profile = build_speed_profile(&route, straight, 0.85, brake_g, accel_g);
+        let profile =
+            build_speed_profile(&route, 0.0, route.length, straight, 0.85, brake_g, accel_g);
         let class = |s: f32| {
-            classify_speed(&profile, PROFILE_DS, route.length, s, straight, brake_g, accel_g)
+            classify_speed(
+                &profile,
+                PROFILE_DS,
+                0.0,
+                route.length,
+                s,
+                straight,
+                brake_g,
+                accel_g,
+            )
         };
         assert_eq!(class(apex), SpeedClass::Coast);
+    }
+
+    #[test]
+    fn speed_profile_rejects_non_finite_route_length() {
+        // Corrupt coordinates from a bad route read must not turn into a giant
+        // allocation: NaN/infinite lengths build no profile at all.
+        let (mut route, _, _) = corner_route();
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            route.length = bad;
+            assert!(
+                build_speed_profile(&route, 0.0, 600.0, 38.9, 0.85, 0.75, 0.35).is_empty(),
+                "length {bad} must build no profile"
+            );
+        }
+    }
+
+    #[test]
+    fn speed_profile_window_is_bounded_and_offset() {
+        // A windowed build only allocates the window, and classification with
+        // the window offset agrees with the full-route profile mid-window.
+        let (route, apex, _) = corner_route();
+        let straight = 140.0 / 3.6;
+        let (brake_g, accel_g) = (0.75, 0.35);
+        let start = 100.0f32;
+        let window =
+            build_speed_profile(&route, start, start + 200.0, straight, 0.85, brake_g, accel_g);
+        assert_eq!(window.len(), 201);
+        let full =
+            build_speed_profile(&route, 0.0, route.length, straight, 0.85, brake_g, accel_g);
+        for s in [apex - 20.0, apex, apex + 30.0] {
+            assert_eq!(
+                classify_speed(&window, PROFILE_DS, start, route.length, s, straight, brake_g, accel_g),
+                classify_speed(&full, PROFILE_DS, 0.0, route.length, s, straight, brake_g, accel_g),
+                "windowed profile disagrees at s={s:.0} m"
+            );
+        }
     }
 }

@@ -13,22 +13,6 @@ use pengvin_mod::input::{
 use crate::MAX_TRACE_MARKERS;
 use crate::math::joaat;
 
-pub const COLOR_NAMES: [&str; 7] = [
-    "COLOR_PERSONAL",
-    "COLOR_PINK",
-    "COLOR_RED",
-    "COLOR_BLUE",
-    "COLOR_ORANGE",
-    "COLOR_GREEN",
-    "COLOR_YELLOW",
-];
-
-pub fn color_index_of(name: &str) -> Option<usize> {
-    COLOR_NAMES
-        .iter()
-        .position(|c| c.eq_ignore_ascii_case(name.trim()))
-}
-
 pub const DEFAULT_INI: &str = "\
 ; Speed Trace GPS settings. Delete this file to get the defaults back. Saving it re-reads it (within a second).
 [General]
@@ -495,7 +479,9 @@ pub fn load_settings(path: &Path) -> (Settings, Option<SystemTime>, Vec<String>)
     s.spacing = ini.f32("Arrows", "Spacing", 18.0).max(2.0);
     s.spacing_seconds = ini.f32("Arrows", "SpacingSeconds", 0.8).clamp(0.0, 5.0);
     s.min_distance = ini.f32("Arrows", "MinDistance", 15.0);
-    s.max_distance = ini.f32("Arrows", "MaxDistance", 65.0).max(s.min_distance + 5.0);
+    s.max_distance = ini
+        .f32("Arrows", "MaxDistance", 65.0)
+        .max(s.min_distance + 5.0);
     s.max_count = ini.i32("Arrows", "MaxCount", 10).clamp(1, 30) as usize;
     s.curve_turn_degrees = ini.f32("Arrows", "CurveTurnDegrees", 15.0).clamp(0.0, 90.0);
     s.speed_lookahead = ini.f32("Arrows", "SpeedLookahead", 2.0).clamp(0.0, 10.0);
@@ -516,7 +502,9 @@ pub fn load_settings(path: &Path) -> (Settings, Option<SystemTime>, Vec<String>)
     s.arrow_marker_opacity = ini.f32("Arrows", "MarkerOpacity", 1.0).clamp(0.0, 1.0);
     s.arrow_marker_thickness = ini.f32("Arrows", "MarkerThickness", 0.2).clamp(0.05, 1.0);
     s.arrow_marker_tilt = ini.f32("Arrows", "MarkerTilt", 0.0).clamp(0.0, 80.0);
-    s.waypoint_color = ini.str("Arrows", "WaypointColor", "COLOR_PERSONAL").to_owned();
+    s.waypoint_color = ini
+        .str("Arrows", "WaypointColor", "COLOR_PERSONAL")
+        .to_owned();
     s.mission_color = ini.str("Arrows", "MissionColor", "COLOR_PINK").to_owned();
     s.waypoint_color_hash = joaat(&s.waypoint_color);
     s.mission_color_hash = joaat(&s.mission_color);
@@ -538,18 +526,23 @@ pub fn load_settings(path: &Path) -> (Settings, Option<SystemTime>, Vec<String>)
     s.turn_degrees = ini.f32("TurnSigns", "TurnDegrees", 60.0).clamp(10.0, 170.0);
     s.turn_look = ini.f32("TurnSigns", "TurnLook", 15.0).clamp(4.0, 60.0);
     s.sign_height = ini.f32("TurnSigns", "Height", 5.0).clamp(0.5, 30.0);
-    s.sign_max_distance = ini.f32("TurnSigns", "MaxDistance", 130.0).clamp(20.0, 400.0);
+    s.sign_max_distance = ini
+        .f32("TurnSigns", "MaxDistance", 130.0)
+        .clamp(20.0, 400.0);
     s.sign_min_distance = ini.f32("TurnSigns", "MinDistance", 8.0).clamp(-20.0, 100.0);
 
     // Speed trace (racing-line style colouring by route geometry)
     s.speed_trace = ini.i32("SpeedTrace", "Enabled", 1) != 0;
     s.trace_sample_step = ini.f32("SpeedTrace", "SampleStep", 2.5).clamp(1.5, 20.0);
-    s.trace_max_count =
-        ini.i32("SpeedTrace", "MaxCount", 48).clamp(10, MAX_TRACE_MARKERS as i32) as usize;
+    s.trace_max_count = ini
+        .i32("SpeedTrace", "MaxCount", 48)
+        .clamp(10, MAX_TRACE_MARKERS as i32) as usize;
     s.trace_width_scale = ini.f32("SpeedTrace", "WidthScale", 2.4).clamp(0.2, 6.0);
     s.trace_thickness = ini.f32("SpeedTrace", "Thickness", 0.05).clamp(0.02, 1.0);
     s.trace_opacity = ini.f32("SpeedTrace", "Opacity", 0.95).clamp(0.05, 1.0);
-    let straight_kmh = ini.f32("SpeedTrace", "StraightSpeedKmh", 140.0).clamp(40.0, 320.0);
+    let straight_kmh = ini
+        .f32("SpeedTrace", "StraightSpeedKmh", 140.0)
+        .clamp(40.0, 320.0);
     s.trace_straight_speed = straight_kmh / 3.6;
     s.trace_max_lat_g = ini.f32("SpeedTrace", "MaxLatG", 0.85).clamp(0.2, 2.5);
     s.trace_brake_g = ini.f32("SpeedTrace", "BrakeG", 0.75).clamp(0.2, 3.0);
@@ -601,7 +594,11 @@ mod tests {
         // Legacy Marker=0 warning check
         assert!(ini_write(&path, "Arrows", "Marker", "0"));
         let (_, _, notes2) = load_settings(&path);
-        assert!(notes2.iter().any(|n| n.contains("LED arrow props are gone")));
+        assert!(
+            notes2
+                .iter()
+                .any(|n| n.contains("LED arrow props are gone"))
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -610,8 +607,7 @@ mod tests {
     fn trace_max_count_is_capped_below_marker_pool() {
         // An over-large MaxCount from an edited INI must clamp to the cap that
         // leaves headroom in the title's small marker pool for turn signs.
-        let dir =
-            std::env::temp_dir().join(format!("gps_hud_test_cap_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("gps_hud_test_cap_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("GpsArrows.ini");
         fs::write(&path, DEFAULT_INI.replace("MaxCount=48", "MaxCount=120")).unwrap();

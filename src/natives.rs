@@ -106,8 +106,11 @@ pub fn entity_model(host: Host, e: Entity) -> u64 {
 }
 
 pub fn get_entity_coords(host: Host, e: Entity) -> V3 {
-    unsafe { host.natives().call::<2>(N_GET_ENTITY_COORDS, &[e.a, e.b, 0]) }
-        .map_or(V3::ZERO, V3::from_cells)
+    unsafe {
+        host.natives()
+            .call::<2>(N_GET_ENTITY_COORDS, &[e.a, e.b, 0])
+    }
+    .map_or(V3::ZERO, V3::from_cells)
 }
 
 pub fn get_entity_speed(host: Host, e: Entity) -> f32 {
@@ -160,8 +163,7 @@ pub fn is_waypoint_active(host: Host) -> bool {
 }
 
 pub fn get_waypoint_coords(host: Host) -> V3 {
-    unsafe { host.natives().call::<2>(N_GET_WAYPOINT_COORDS, &[]) }
-        .map_or(V3::ZERO, V3::from_cells)
+    unsafe { host.natives().call::<2>(N_GET_WAYPOINT_COORDS, &[]) }.map_or(V3::ZERO, V3::from_cells)
 }
 
 pub fn get_frame_time(host: Host) -> f32 {
@@ -272,78 +274,4 @@ pub fn marker_remove(host: Host, handle: i32) {
     unsafe {
         host.natives().call_void(N_REMOVE_MARKER, &[handle as u64]);
     }
-}
-
-// ---------------------------------------------------------------------------
-// Traffic vehicle probing (resolved at runtime by native name)
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy, Debug)]
-pub struct TrafficNatives {
-    pub closest_vehicle: u64,
-    pub does_entity_exist: u64,
-    pub available: bool,
-    resolved: bool,
-}
-
-impl Default for TrafficNatives {
-    fn default() -> Self {
-        Self {
-            closest_vehicle: 0,
-            does_entity_exist: 0,
-            available: false,
-            resolved: false,
-        }
-    }
-}
-
-impl TrafficNatives {
-    pub fn resolve(&mut self, host: Host) {
-        if self.resolved {
-            return;
-        }
-        self.resolved = true;
-        let n = host.natives();
-        self.closest_vehicle = n.resolve("GET_CLOSEST_VEHICLE").unwrap_or(0);
-        self.does_entity_exist = n.resolve("DOES_ENTITY_EXIST").unwrap_or(0);
-        // Best-effort fallback name.
-        if self.closest_vehicle == 0 {
-            self.closest_vehicle = n.resolve("GET_RANDOM_VEHICLE_IN_SPHERE").unwrap_or(0);
-        }
-        self.available = self.closest_vehicle != 0;
-    }
-}
-
-/// Returns the closest vehicle near `pos` within `radius`, or NONE.
-/// Signature follows GTA V: (x, y, z, radius, modelHash, flags).
-pub fn closest_vehicle_near(
-    host: Host,
-    nat: &TrafficNatives,
-    pos: V3,
-    radius: f32,
-    model_hash: u64,
-    flags: i32,
-) -> Entity {
-    if nat.closest_vehicle == 0 {
-        return Entity::NONE;
-    }
-    let c = pos.to_cells();
-    unsafe {
-        host.natives().call::<2>(
-            nat.closest_vehicle,
-            &[c[0], c[1], fc(radius), model_hash, flags as u64],
-        )
-    }
-    .map_or(Entity::NONE, |r| Entity { a: r[0], b: r[1] })
-}
-
-pub fn entity_exists(host: Host, nat: &TrafficNatives, e: Entity) -> bool {
-    if !e.valid() {
-        return false;
-    }
-    if nat.does_entity_exist == 0 {
-        return true;
-    }
-    unsafe { host.natives().call::<1>(nat.does_entity_exist, &[e.a, e.b]) }
-        .is_some_and(|r| (r[0] & 0xFF) != 0)
 }

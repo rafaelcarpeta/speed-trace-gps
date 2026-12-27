@@ -16,8 +16,7 @@ It also keeps the floating turn / keep-left-right signs, with an option to turn 
 - Estimates speed/braking zones from the **route geometry ahead**:
   - corner curvature gives a lateral-grip corner speed limit;
   - a **backward braking pass** starts red braking zones early enough for each corner and the destination;
-  - a **forward acceleration pass** makes the section after each corner exit green again (speed builds up on corner exit, tapering near straight-line top speed);
-  - **traffic detected on the route ahead** caps the profile at that vehicle's speed and propagates braking backward when a collision is imminent, so the trace turns red early enough.
+  - a **forward acceleration pass** makes the section after each corner exit green again (speed builds up on corner exit, tapering near straight-line top speed).
 - **Road relief/slope does not affect the trace** — the trace is laid flat at road/asphalt height and only route curves + the destination drive the coloring.
 - This is a driving guide (a GPS-route speed trace), not the game's hidden "perfect racing line" and not real grip/physics.
 

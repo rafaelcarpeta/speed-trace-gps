@@ -23,15 +23,12 @@ use pengvin_mod::{Host, LogLevel, NativeMod, declare_mod};
 
 use crate::math::{Entity, K_DEG, M3, V3, orientation_for, signed_turn};
 use crate::natives::{
-    closest_vehicle_near, draw_light_with_range, entity_exists, entity_model, game_image_base,
-    get_entity_coords, get_entity_speed, get_frame_time, get_vehicle_ped_is_using,
-    get_waypoint_coords, ground_at, is_entity_dead, is_model_road_vehicle, is_screen_faded_out,
-    is_waypoint_active, marker_create, marker_remove, model_dims, player_ped_id, read_bytes,
-    read_u32, read_u64, TrafficNatives,
+    draw_light_with_range, entity_model, game_image_base, get_entity_coords, get_entity_speed,
+    get_frame_time, get_vehicle_ped_is_using, get_waypoint_coords, ground_at, is_entity_dead,
+    is_model_road_vehicle, is_screen_faded_out, is_waypoint_active, marker_create, marker_remove,
+    model_dims, player_ped_id, read_bytes, read_u32, read_u64,
 };
-use crate::settings::{
-    Settings, color_index_of, ini_mtime, ini_write, load_settings,
-};
+use crate::settings::{Settings, ini_mtime, ini_write, load_settings};
 
 // ---------------------------------------------------------------------------
 // GPS manager layout (build 1.0.2.1)
@@ -285,7 +282,11 @@ fn local_segment_spacing(route: &Route, s: f32) -> f32 {
     for j in i.saturating_sub(1)..=hi {
         m = m.max(route.cum[j + 1] - route.cum[j]);
     }
-    if m.is_finite() && m > 0.0 { m } else { PROFILE_DS }
+    if m.is_finite() && m > 0.0 {
+        m
+    } else {
+        PROFILE_DS
+    }
 }
 
 /// Builds the target speed profile along the route (m/s) on a 1 m grid, over the
@@ -421,8 +422,8 @@ fn classify_speed(
     if n < 3 || profile_ds <= 0.01 || !profile_start.is_finite() {
         return SpeedClass::Fast;
     }
-    let idx = ((s - profile_start).clamp(0.0, route_length - profile_start) / profile_ds).round()
-        as isize;
+    let window_len = (route_length - profile_start).max(0.0);
+    let idx = ((s - profile_start).clamp(0.0, window_len) / profile_ds).round() as isize;
     let i = idx.clamp(0, (n - 1) as isize) as usize;
     // Central difference over about +/- 2 m.
     let span = ((2.0 / profile_ds).round() as usize).max(1);
@@ -459,12 +460,6 @@ enum SpeedClass {
     Fast,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct TrafficObstacle {
-    s: f32,
-    speed: f32,
-}
-
 #[derive(Clone)]
 struct OverlayState {
     debug_line: Option<String>,
@@ -499,8 +494,6 @@ struct GpsEngine {
     dir: PathBuf,
     s: Settings,
     ini_mtime: Option<SystemTime>,
-    custom_waypoint_color: Option<String>,
-    custom_mission_color: Option<String>,
     marker_model: ModelInfo,
     marker_color: u32,
 
@@ -540,12 +533,6 @@ struct GpsEngine {
     speed_profile_sig: u64,
     speed_profile_ds: f32,
 
-    // Traffic vehicle detection (dynamic obstacle on route).
-    traffic_natives: TrafficNatives,
-    traffic_candidate: Option<TrafficObstacle>,
-    traffic_scan_at: Instant,
-    traffic_speed_profile: Vec<f32>,
-
     started: bool,
     needs_refresh: bool,
     last_ini_check: Instant,
@@ -565,8 +552,6 @@ impl GpsEngine {
             dir,
             s: Settings::default(),
             ini_mtime: None,
-            custom_waypoint_color: None,
-            custom_mission_color: None,
             marker_model: ModelInfo::default(),
             marker_color: 0,
             live_markers: Vec::new(),
@@ -601,11 +586,6 @@ impl GpsEngine {
             speed_profile_sig: 0,
             speed_profile_ds: 0.0,
 
-            traffic_natives: TrafficNatives::default(),
-            traffic_candidate: None,
-            traffic_scan_at: past,
-            traffic_speed_profile: Vec::new(),
-
             started: false,
             needs_refresh: false,
             last_ini_check: Instant::now(),
@@ -619,7 +599,8 @@ impl GpsEngine {
     }
 
     fn log(&self, msg: &str) {
-        self.host.log(LogLevel::Info, &format!("Speed Trace GPS: {msg}"));
+        self.host
+            .log(LogLevel::Info, &format!("Speed Trace GPS: {msg}"));
     }
 
     fn ini_path(&self) -> PathBuf {
@@ -649,12 +630,6 @@ impl GpsEngine {
         }
         self.s = s;
         self.ini_mtime = mtime;
-        if color_index_of(&self.s.waypoint_color).is_none() {
-            self.custom_waypoint_color = Some(self.s.waypoint_color.clone());
-        }
-        if color_index_of(&self.s.mission_color).is_none() {
-            self.custom_mission_color = Some(self.s.mission_color.clone());
-        }
         self.log(&format!(
             "settings: {} chevrons every {:.0} m, turn signs {}, toggle key 0x{:X}",
             self.s.max_count,
@@ -1001,15 +976,7 @@ impl GpsEngine {
             }
             let fade = if self.s.fade { 0.0 } else { 1.0 };
             let alpha = marker_fade_step(fade);
-            let h = self.marker_at(
-                0,
-                p.pos,
-                p.rot,
-                p.color,
-                p.scale,
-                p.thick,
-                p.opacity * fade,
-            );
+            let h = self.marker_at(0, p.pos, p.rot, p.color, p.scale, p.thick, p.opacity * fade);
             let target = if is_signs {
                 &mut self.signs[idx]
             } else {
@@ -1130,37 +1097,34 @@ impl GpsEngine {
         let mut start = 0.0f32;
         let mut last = 0.0f32;
 
-        let close = |out: &mut Vec<Turn>,
-                     inside: &mut bool,
-                     dir: i32,
-                     mut start: f32,
-                     last: f32| {
-            *inside = false;
-            if let Some(prev) = out.last()
-                && prev.dir == dir
-                && start - prev.to < self.s.turn_look
-            {
-                start = prev.from;
-                out.pop();
-            }
-            let mid = (start + last) * 0.5;
-            let incoming = self.turn_at(mid).map(|(_, h)| h).unwrap_or_else(|| {
-                (self.route.point_at(mid)
-                    - self.route.point_at((mid - self.s.turn_look).max(0.0)))
-                .flat()
-                .norm()
-            });
-            if incoming.len() > 0.5 {
-                out.push(Turn {
-                    s: mid,
-                    dir,
-                    incoming,
-                    from: start,
-                    to: last,
-                    keep: false,
+        let close =
+            |out: &mut Vec<Turn>, inside: &mut bool, dir: i32, mut start: f32, last: f32| {
+                *inside = false;
+                if let Some(prev) = out.last()
+                    && prev.dir == dir
+                    && start - prev.to < self.s.turn_look
+                {
+                    start = prev.from;
+                    out.pop();
+                }
+                let mid = (start + last) * 0.5;
+                let incoming = self.turn_at(mid).map(|(_, h)| h).unwrap_or_else(|| {
+                    (self.route.point_at(mid)
+                        - self.route.point_at((mid - self.s.turn_look).max(0.0)))
+                    .flat()
+                    .norm()
                 });
-            }
-        };
+                if incoming.len() > 0.5 {
+                    out.push(Turn {
+                        s: mid,
+                        dir,
+                        incoming,
+                        from: start,
+                        to: last,
+                        keep: false,
+                    });
+                }
+            };
 
         let mut s = from.max(0.0);
         while s <= to {
@@ -1238,7 +1202,8 @@ impl GpsEngine {
             face,
         );
         p.pos = p.road + V3::new(0.0, 0.0, self.s.sign_height)
-            - p.rot.apply(V3::new(anchor.x * k.x, anchor.y * k.y, anchor.z * k.z));
+            - p.rot
+                .apply(V3::new(anchor.x * k.x, anchor.y * k.y, anchor.z * k.z));
         p.posed = true;
         true
     }
@@ -1286,9 +1251,9 @@ impl GpsEngine {
         } else {
             0.0
         };
-        let window_start =
-            (((s0 - PROFILE_BEHIND) / PROFILE_WINDOW_STEP).floor() * PROFILE_WINDOW_STEP)
-                .clamp(0.0, self.route.length);
+        let window_start = (((s0 - PROFILE_BEHIND) / PROFILE_WINDOW_STEP).floor()
+            * PROFILE_WINDOW_STEP)
+            .clamp(0.0, self.route.length);
         let sig = self.speed_profile_sig();
         if self.speed_profile_route == self.route.id
             && self.speed_profile_sig == sig
@@ -1316,165 +1281,9 @@ impl GpsEngine {
         self.speed_profile_ds = PROFILE_DS;
     }
 
-    fn scan_traffic_obstacle(&self, s0: f32, own_vehicle: Entity) -> Option<TrafficObstacle> {
-        let nat = &self.traffic_natives;
-        if !nat.available || self.route.pts.len() < 3 {
-            return None;
-        }
-
-        let max_ahead = (self.s.max_distance + self.speed_extra).min(self.s.speed_max_distance);
-        let lookahead = max_ahead.max(40.0).min(140.0);
-        let end = (s0 + lookahead).min(self.route.length - 2.0);
-        if end <= s0 + 5.0 {
-            return None;
-        }
-
-        let mut best: Option<TrafficObstacle> = None;
-        let mut seen: [Entity; 8] = [Entity::NONE; 8];
-        let mut seen_n = 0usize;
-
-        // Probe a few points along the route ahead for the closest vehicle.
-        let mut probe_s = s0 + 6.0;
-        while probe_s <= end {
-            let p = self.route.point_at(probe_s);
-            let ent = closest_vehicle_near(self.host, nat, p, 4.5, 0, 70);
-            probe_s += 10.0;
-
-            if !ent.valid() || ent == own_vehicle {
-                continue;
-            }
-            if seen[..seen_n].contains(&ent) {
-                continue;
-            }
-            if seen_n < seen.len() {
-                seen[seen_n] = ent;
-                seen_n += 1;
-            }
-
-            if !entity_exists(self.host, nat, ent) || is_entity_dead(self.host, ent) {
-                continue;
-            }
-
-            let pos = get_entity_coords(self.host, ent);
-            let (vs, off) = self.route.project(pos, (s0 - 5.0).max(0.0), end + 20.0);
-            if off > 3.0 {
-                continue; // not on the same path / collision line
-            }
-            let ahead = vs - s0;
-            if ahead < 3.0 || ahead > lookahead + 10.0 {
-                continue;
-            }
-
-            let v_target = get_entity_speed(self.host, ent).max(0.0);
-            let obs = TrafficObstacle { s: vs, speed: v_target };
-            let closer = match best {
-                Some(b) => obs.s < b.s,
-                None => true,
-            };
-            if closer {
-                best = Some(obs);
-            }
-        }
-
-        best
-    }
-
-    fn imminent_traffic_obstacle(&self, s0: f32, own_speed: f32) -> Option<TrafficObstacle> {
-        let obs = self.traffic_candidate?;
-        let d = obs.s - s0;
-        let v = own_speed.max(0.0);
-        let vt = obs.speed.max(0.0);
-        let closing = v - vt;
-        if d <= 1.0 || d > 160.0 || closing <= 0.5 {
-            return None;
-        }
-        let brake_a = (self.s.trace_brake_g.max(0.2) * 9.81).max(0.5);
-        let d_need = (v * v - vt * vt).max(0.0) / (2.0 * brake_a);
-        let margin = 3.0 + v * 0.25;
-        if d <= d_need + margin {
-            Some(obs)
-        } else {
-            None
-        }
-    }
-
-    fn update_traffic(&mut self, s0: f32, own_speed: f32, own_vehicle: Entity, trace_mode: bool) {
-        self.traffic_speed_profile.clear();
-        if !trace_mode || self.route.pts.len() < 3 {
-            self.traffic_candidate = None;
-            return;
-        }
-
-        self.traffic_natives.resolve(self.host);
-        if !self.traffic_natives.available {
-            self.traffic_candidate = None;
-            return;
-        }
-
-        let now = Instant::now();
-        if now.duration_since(self.traffic_scan_at) >= Duration::from_millis(250) {
-            self.traffic_scan_at = now;
-            self.traffic_candidate = self.scan_traffic_obstacle(s0, own_vehicle);
-        } else if let Some(obs) = self.traffic_candidate {
-            // Drop stale candidate once it is no longer ahead of us.
-            if obs.s <= s0 - 5.0 || obs.s > self.route.length + 5.0 {
-                self.traffic_candidate = None;
-            }
-        }
-
-        let Some(obs) = self.imminent_traffic_obstacle(s0, own_speed) else {
-            return;
-        };
-
-        self.ensure_speed_profile();
-        if self.speed_profile.is_empty() {
-            return;
-        }
-
-        // Copy geometry profile and impose the traffic obstacle speed limit, then
-        // propagate braking backward so the red zone starts at the right distance.
-        let mut v = self.speed_profile.clone();
-        let n = v.len();
-        if n < 3 {
-            return;
-        }
-        let ds = self.speed_profile_ds.max(0.2);
-        let brake_a = (self.s.trace_brake_g.max(0.2) * 9.81).max(0.5);
-        let obs_idx =
-            (((obs.s - self.speed_profile_start).clamp(0.0, self.route.length)) / ds).round()
-                as usize;
-        let obs_idx = obs_idx.min(n - 1);
-        let v_obs = obs.speed.max(0.0);
-
-        // Cap a small window around the obstacle (vehicle body length).
-        let half = ((4.0 / ds).ceil() as usize).max(1);
-        let lo = obs_idx.saturating_sub(half);
-        let hi = (obs_idx + half).min(n - 1);
-        for item in v.iter_mut().take(hi + 1).skip(lo) {
-            if *item > v_obs {
-                *item = v_obs;
-            }
-        }
-
-        // Backward pass: brake early enough for the traffic obstacle.
-        for i in (0..obs_idx.min(n - 1)).rev() {
-            let allowed = (v[i + 1] * v[i + 1] + 2.0 * brake_a * ds).sqrt();
-            if v[i] > allowed {
-                v[i] = allowed;
-            }
-        }
-
-        self.traffic_speed_profile = v;
-    }
-
     fn speed_class_at(&self, s: f32) -> SpeedClass {
-        let profile = if self.traffic_speed_profile.is_empty() {
-            &self.speed_profile
-        } else {
-            &self.traffic_speed_profile
-        };
         classify_speed(
-            profile,
+            &self.speed_profile,
             self.speed_profile_ds,
             self.speed_profile_start,
             self.route.length,
@@ -1553,13 +1362,20 @@ impl GpsEngine {
             let lo = s0 + self.s.sign_min_distance;
             let hi = s0
                 + (self.s.sign_max_distance + speed_extra).min(self.s.speed_max_distance + 100.0);
+            let mut has_game_instruction = false;
             if self.s.signs_from_game && self.route.from_gps && self.gps_instr_ok {
+                has_game_instruction = self.gps_instr.iter().any(|instr| {
+                    (instr.side == 1 || instr.side == 2)
+                        && instr.code != 0
+                        && instr.code != 7
+                        && (instr.code != 3 || self.s.keep_signs)
+                });
                 turns = self.instruction_turns(lo, hi);
             }
-            // The game sometimes exposes no usable directions for the active route
-            // (empty list, or only straight/arrive entries). Fall back to route
-            // geometry so turns still get their 3D signs.
-            if turns.is_empty() {
+            // Fall back to route geometry only when the route exposes no usable
+            // game instruction at all. This keeps Source=Game from being replaced
+            // by geometry just because the next instruction is outside the window.
+            if turns.is_empty() && !has_game_instruction {
                 for t in self.find_turns(lo - 2.0 * self.s.turn_look, hi + 2.0 * self.s.turn_look) {
                     if t.s >= lo && t.s <= hi {
                         turns.push(t);
@@ -1671,7 +1487,8 @@ impl GpsEngine {
     // -----------------------------------------------------------------------
 
     fn gps_slot_addr(&mut self, i: usize, now: Instant) -> usize {
-        if self.gps_slots_ptr == 0 || now.duration_since(self.gps_slots_at) > Duration::from_secs(1) {
+        if self.gps_slots_ptr == 0 || now.duration_since(self.gps_slots_at) > Duration::from_secs(1)
+        {
             self.gps_slots_at = now;
             let base = game_image_base(self.host);
             let slots = if base != 0 {
@@ -2066,7 +1883,10 @@ impl GpsEngine {
         let alpha_s = 1.0 - (-dt * 1.5).exp();
         self.speed_extra += (speed * self.s.speed_lookahead - self.speed_extra) * alpha_s;
         self.speed_smooth += (speed - self.speed_smooth) * alpha_s;
-        self.spacing = self.s.spacing.max(self.speed_smooth * self.s.spacing_seconds);
+        self.spacing = self
+            .s
+            .spacing
+            .max(self.speed_smooth * self.s.spacing_seconds);
         let max_dist = self
             .s
             .max_distance
@@ -2081,10 +1901,11 @@ impl GpsEngine {
                 + ((max_dist - self.s.max_distance) / self.spacing)
                     .ceil()
                     .max(0.0) as usize;
-            (self.spacing, ((nominal as f32 * 1.6).ceil() as usize).min(30))
+            (
+                self.spacing,
+                ((nominal as f32 * 1.6).ceil() as usize).min(30),
+            )
         };
-
-        self.update_traffic(s0, speed, veh, trace_mode);
 
         let end = (s0 + max_dist).min(if self.route.ends_at_dest {
             self.route.length - 3.0
@@ -2158,9 +1979,7 @@ impl GpsEngine {
         while i > 0 {
             i -= 1;
             let road = self.places[i].road;
-            let (ps, pd) =
-                self.route
-                    .project(road, s0 - 100.0, end + step + 100.0);
+            let (ps, pd) = self.route.project(road, s0 - 100.0, end + step + 100.0);
             self.places[i].s = ps;
             if self.places[i].leaving {
                 continue;
@@ -2235,7 +2054,12 @@ impl GpsEngine {
         let mut next = if last_kept.is_none() {
             s0 + self.s.min_distance + 1.0
         } else {
-            ref_s + if trace_mode { step } else { self.arrow_step(ref_s) }
+            ref_s
+                + if trace_mode {
+                    step
+                } else {
+                    self.arrow_step(ref_s)
+                }
         };
 
         // Reversing along the route: backfill arrows between the car and the nearest kept arrow.
@@ -2252,8 +2076,7 @@ impl GpsEngine {
                     self.arrow_step((b_s - self.spacing).max(0.0))
                 };
             while prev >= lo && kept < max_count {
-                let expected_z =
-                    b_z + self.route.point_at(prev).z - self.route.point_at(b_s).z;
+                let expected_z = b_z + self.route.point_at(prev).z - self.route.point_at(b_s).z;
                 let color = if trace_mode {
                     self.speed_color_at(prev)
                 } else {
@@ -2275,8 +2098,7 @@ impl GpsEngine {
         }
 
         while next <= end && kept < max_count {
-            let expected_z =
-                ref_z + self.route.point_at(next).z - self.route.point_at(ref_s).z;
+            let expected_z = ref_z + self.route.point_at(next).z - self.route.point_at(ref_s).z;
             let color = if trace_mode {
                 self.speed_color_at(next)
             } else {
@@ -2740,13 +2562,7 @@ impl NativeMod for GpsHudMod {
                     6.0 * s,
                 );
                 surface.outline(bx, by, box_w, box_h, accent, 6.0 * s, 1.2 * s);
-                surface.circle(
-                    bx + pad_x + dot_r,
-                    by + box_h * 0.5,
-                    dot_r,
-                    accent,
-                    0.0,
-                );
+                surface.circle(bx + pad_x + dot_r, by + box_h * 0.5, dot_r, accent, 0.0);
                 surface.text(
                     bx + pad_x + dot_r * 2.0 + 10.0 * s,
                     by + (box_h - th) * 0.5,
@@ -2874,7 +2690,8 @@ mod tests {
         let start = 150.0f32;
         let steps = 24;
         for k in 1..=steps {
-            let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::FRAC_PI_2 * (k as f32 / steps as f32);
+            let a = -std::f32::consts::FRAC_PI_2
+                + std::f32::consts::FRAC_PI_2 * (k as f32 / steps as f32);
             pts.push(V3::new(start + r * a.cos(), r + r * a.sin(), 0.0));
         }
         let mut y = r;
@@ -2947,8 +2764,14 @@ mod tests {
         let brake_i = ((apex - 30.0) / PROFILE_DS).round() as usize;
         let exit_i = (exit / PROFILE_DS).round() as usize;
         let post_i = ((exit + 6.0) / PROFILE_DS).round() as usize;
-        assert!(profile[exit_i] < profile[brake_i] - 5.0, "corner speed below straight");
-        assert!(profile[post_i] > profile[exit_i], "speed climbs on corner exit");
+        assert!(
+            profile[exit_i] < profile[brake_i] - 5.0,
+            "corner speed below straight"
+        );
+        assert!(
+            profile[post_i] > profile[exit_i],
+            "speed climbs on corner exit"
+        );
     }
 
     /// Same 90-degree corner as `corner_route_with_radius`, but the route points are
@@ -3086,15 +2909,39 @@ mod tests {
         let straight = 140.0 / 3.6;
         let (brake_g, accel_g) = (0.75, 0.35);
         let start = 100.0f32;
-        let window =
-            build_speed_profile(&route, start, start + 200.0, straight, 0.85, brake_g, accel_g);
+        let window = build_speed_profile(
+            &route,
+            start,
+            start + 200.0,
+            straight,
+            0.85,
+            brake_g,
+            accel_g,
+        );
         assert_eq!(window.len(), 201);
-        let full =
-            build_speed_profile(&route, 0.0, route.length, straight, 0.85, brake_g, accel_g);
+        let full = build_speed_profile(&route, 0.0, route.length, straight, 0.85, brake_g, accel_g);
         for s in [apex - 20.0, apex, apex + 30.0] {
             assert_eq!(
-                classify_speed(&window, PROFILE_DS, start, route.length, s, straight, brake_g, accel_g),
-                classify_speed(&full, PROFILE_DS, 0.0, route.length, s, straight, brake_g, accel_g),
+                classify_speed(
+                    &window,
+                    PROFILE_DS,
+                    start,
+                    route.length,
+                    s,
+                    straight,
+                    brake_g,
+                    accel_g
+                ),
+                classify_speed(
+                    &full,
+                    PROFILE_DS,
+                    0.0,
+                    route.length,
+                    s,
+                    straight,
+                    brake_g,
+                    accel_g
+                ),
                 "windowed profile disagrees at s={s:.0} m"
             );
         }

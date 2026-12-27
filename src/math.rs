@@ -55,7 +55,11 @@ impl V3 {
 
     pub fn norm(self) -> Self {
         let l = self.len();
-        if l > 1e-5 { self * (1.0 / l) } else { Self::ZERO }
+        if l > 1e-5 {
+            self * (1.0 / l)
+        } else {
+            Self::ZERO
+        }
     }
 
     pub const fn flat(self) -> Self {
@@ -130,9 +134,8 @@ impl M3 {
         let mut r = Self::default();
         for i in 0..3 {
             for j in 0..3 {
-                r.m[i][j] = self.m[i][0] * o.m[0][j]
-                    + self.m[i][1] * o.m[1][j]
-                    + self.m[i][2] * o.m[2][j];
+                r.m[i][j] =
+                    self.m[i][0] * o.m[0][j] + self.m[i][1] * o.m[1][j] + self.m[i][2] * o.m[2][j];
             }
         }
         r
